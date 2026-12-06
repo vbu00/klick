@@ -75,6 +75,7 @@ export interface StateView {
   mode: Mode;
   routing: Routing;
   kill_switch: boolean;
+  full_kill_switch_active?: boolean;
   connection: ConnectionView | null;
   server: string | null;
   since: number | null;
@@ -121,6 +122,8 @@ export interface Settings {
   connections: Connection[];
   active_connection: string | null;
   kill_switch: KillSwitch;
+  full_kill_switch?: boolean;
+  browser_vpn?: boolean;
   russia_direct: { domains: boolean; ips: boolean };
   on_server_down: ServerDown;
   restore_on_logon: boolean;
@@ -167,6 +170,7 @@ export interface Appearance {
 
 /** Что можно поменять в настройках поведения: передаются только изменённые поля. */
 export interface Preferences {
+  browser_vpn?: boolean;
   blocked_preset?: boolean;
   ru_domains?: boolean;
   ru_ips?: boolean;

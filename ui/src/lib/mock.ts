@@ -640,6 +640,7 @@ class MockService {
       }
       case 'set_preferences': {
         const p = args.prefs ?? {};
+        if (p.browser_vpn !== undefined) this.settings.browser_vpn = p.browser_vpn;
         if (p.blocked_preset !== undefined) this.settings.blocked_preset = p.blocked_preset;
         if (p.ru_domains !== undefined) this.settings.russia_direct.domains = p.ru_domains;
         if (p.ru_ips !== undefined) this.settings.russia_direct.ips = p.ru_ips;
@@ -652,9 +653,14 @@ class MockService {
         if (p.on_exit !== undefined) this.settings.on_exit = p.on_exit;
         return this.settings;
       }
+      case 'full_kill_switch_set':
+        this.settings.full_kill_switch = args.enabled;
+        this.st = { ...this.st, full_kill_switch_active: args.enabled, kill_switch: args.enabled || this.settings.kill_switch.enabled };
+        this.emitState();
+        return this.st;
       case 'kill_switch_set':
         this.settings.kill_switch.enabled = args.enabled;
-        this.st = { ...this.st, kill_switch: args.enabled };
+        this.st = { ...this.st, kill_switch: args.enabled || !!this.st.full_kill_switch_active };
         this.emitState();
         return this.settings.kill_switch;
       case 'kill_switch_add': {

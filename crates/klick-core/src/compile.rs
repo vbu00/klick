@@ -121,10 +121,25 @@ pub fn compile(input: &CompileInput) -> Value {
     if !exe.is_empty() {
         all.push(format!("PROCESS-PATH-REGEX,{},DIRECT", exact_path_regex(exe)));
     }
-    all.extend(match &user {
+    let mut composed = match &user {
         Some(sets) => compose(s, layout.os, set_rules(sets)),
         None => rules(s, input.catalog, layout.os),
-    });
+    };
+    if s.browser_vpn && layout.os == Os::Windows && input.capture == Capture::Tun {
+        // Keep explicit blocks. WebRTC can use arbitrary UDP/TCP ports, so
+        // route supported browsers before direct exceptions and the fallback.
+        composed.retain(|rule| {
+            let blocks = rule.strip_suffix(",no-resolve").unwrap_or(rule).ends_with(",REJECT");
+            if blocks {
+                all.push(rule.clone());
+            }
+            !blocks
+        });
+        for browser in ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "browser.exe", "chromium.exe"] {
+            all.push(format!("PROCESS-NAME,{browser},{VPN_GROUP}"));
+        }
+    }
+    all.extend(composed);
     cfg.insert("rules".into(), Value::from(all));
     cfg.insert("dns".into(), dns(s, input.catalog, layout.os, input.server_dns, user.as_deref()));
     cfg.insert("sniffer".into(), sniffer());
@@ -970,6 +985,20 @@ mod tests {
         assert!(t.get("tun").is_none());
         assert!(t.get("listeners").is_none());
         assert_eq!(t["external-controller-pipe"], r"\\.\pipe\klick-core");
+    }
+
+    #[test]
+    fn windows_browser_routing_only_overrides_direct_with_tun() {
+        let s = Settings { browser_vpn: true, ..Settings::default() };
+        let (c, l, st) = (catalog(), layout(), sets());
+        let build = |capture| compile(&CompileInput { settings: &s, catalog: &c, layout: &l, capture, provider_path: "providers/a.txt", sets: &st, server_dns: &[] });
+        let name = format!("PROCESS-NAME,msedge.exe,{VPN_GROUP}");
+        let tun = build(Capture::Tun);
+        let rules = tun["rules"].as_array().unwrap();
+        let browser = rules.iter().position(|rule| rule == &name).unwrap();
+        let direct = rules.iter().position(|rule| rule == "MATCH,DIRECT").unwrap();
+        assert!(browser < direct);
+        assert!(!build(Capture::Proxy)["rules"].as_array().unwrap().iter().any(|rule| rule == &name));
     }
 
     fn mac_layout() -> CoreLayout {

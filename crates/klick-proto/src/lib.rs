@@ -78,6 +78,7 @@ pub enum Command {
     /// Тумблер правила: выключенное остаётся в списке, но не работает.
     ListSetEnabled { position: Routing, index: usize, enabled: bool },
     KillSwitchSet { enabled: bool },
+    FullKillSwitchSet { enabled: bool },
     /// Папка программы или путь к её exe: служба сама найдёт папку установки.
     KillSwitchAdd { folder: String },
     KillSwitchRemove { folder: String },
@@ -257,6 +258,7 @@ pub struct FailureView {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
+    pub browser_vpn: Option<bool>,
     /// «Заблокированное в РФ — через VPN» в положении «Только выбранное».
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_preset: Option<bool>,
@@ -373,6 +375,8 @@ pub struct StateView {
     pub mode: Mode,
     pub routing: Routing,
     pub kill_switch: bool,
+    #[serde(default)]
+    pub full_kill_switch_active: bool,
     pub connection: Option<ConnectionView>,
     pub server: Option<String>,
     /// Когда подключились, секунды Unix.

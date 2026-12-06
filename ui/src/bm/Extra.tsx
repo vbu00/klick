@@ -9,7 +9,7 @@ import { useStore } from '../lib/store';
 import type { ErrorInfo, ExitAction, KsProgramView, LogLine, ProgramView, ServerDown, UpdateView } from '../lib/types';
 import { css } from './css';
 import { plural } from './model';
-import { isIos, OS_NAME } from '../lib/platform';
+import { isIos, OS_NAME, PLATFORM } from '../lib/platform';
 import { coreVersion, updateStage, useAbout } from './SettingsTab';
 import { BackBtn, Cap, Chevron, Group, H1, Letter, Radio, Switch, ToggleRow, tintOf } from './ui';
 import { useWin } from './win';
@@ -54,6 +54,7 @@ export function KsPage() {
   const win = useWin();
   const { transport, settings, programNames } = store;
   const [status, setStatus] = useState<KsProgramView[] | null>(null);
+  const [fullPending, setFullPending] = useState(false);
   const [running, setRunning] = useState<ProgramView[] | null>(null);
   const folders = settings?.kill_switch.programs.map((p) => p.folder).join('|') ?? '';
   useEffect(() => {
@@ -70,6 +71,8 @@ export function KsPage() {
   }, [transport]);
   if (!settings) return null;
   const ks = settings.kill_switch;
+  const full = !!settings.full_kill_switch;
+  const fullActive = !!store.state?.full_kill_switch_active;
   const taken = (f: string | null) => !!f && ks.programs.some((p) => p.folder.toLowerCase() === f.toLowerCase());
   const free = (running ?? []).filter((p) => p.folder && !taken(p.folder));
 
@@ -87,7 +90,15 @@ export function KsPage() {
       <BackBtn label="Настройки" onClick={win.back} />
       <H1>Kill Switch</H1>
       <Group style="margin-top: 24px; padding: 0 16px">
-        {[<ToggleRow key="k" title={ks.enabled ? 'Включён' : 'Выключен'} sub="Без VPN выбранные программы остаются без интернета" on={ks.enabled} onChange={(v) => void store.ksSet(v)} />]}
+        {[
+          PLATFORM === 'win' ? <ToggleRow key="full" title="Весь компьютер" sub={full ? (fullActive ? 'Выход в интернет только через VPN' : 'Полная защита недоступна') : 'VPN (TUN) и сервер с IP-адресом'} on={full} onChange={(enabled) => {
+            if (fullPending) return;
+            setFullPending(true);
+            void store.fullKsSet(enabled).finally(() => setFullPending(false));
+          }} /> : null,
+          <ToggleRow key="k" title="По программам" sub="Без VPN выбранные программы остаются без интернета" on={ks.enabled} onChange={(v) => void store.ksSet(v)} />,
+        ]}
+
       </Group>
 
       <div style={css('display: flex; align-items: flex-end; justify-content: space-between; margin-top: 24px; padding: 0 4px')}>

@@ -135,6 +135,16 @@ export function errorText(code: string, params?: Params): string {
     case 'list.bad_index':
     case 'list.not_found':
       return 'Правило уже удалено';
+    case 'killswitch.full_requires_tun':
+      return 'Для полной защиты выберите VPN (TUN) и режим «Всё, кроме исключений»';
+    case 'killswitch.full_reconnect':
+      return 'Фильтры защиты восстановлены. Подключитесь к VPN снова';
+    case 'killswitch.full_endpoint':
+      return 'В активном подключении нужен поддерживаемый VPN-сервер с числовым IP-адресом';
+    case 'killswitch.full_disconnect_first':
+      return 'Сначала отключите VPN, затем измените полный Kill Switch';
+    case 'killswitch.full_unavailable':
+      return 'Полная защита недоступна: проверьте службу Base Filtering Engine (BFE) в Windows';
     case 'killswitch.no_programs':
       return isMac ? 'Программа не найдена' : 'В папке нет программ (.exe)';
     case 'input.bad_appearance':
@@ -232,6 +242,8 @@ export function noticeText(code: string, params?: Params): NoticeText | null {
       return { title: 'Ядро перезапущено', text: 'Соединение восстановлено', tone: 'dim' };
     case 'vpn.core_crashed':
       return { title: 'VPN остановлен', text: 'Ядро не запускается. Подробности — в журнале', tone: 'bad' };
+    case 'killswitch.full_unavailable':
+      return { title: 'Полный Kill Switch недоступен', text: 'Проверьте службу Base Filtering Engine (BFE) в Windows', tone: 'bad' };
     case 'killswitch.failed':
       return { title: 'Kill Switch не применился', text: 'Нужна служба kl!ck с правами системы', tone: 'bad' };
     case 'killswitch.partial':

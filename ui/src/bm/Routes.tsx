@@ -1,6 +1,6 @@
 // «Маршруты» по макету: что пускать через VPN, исключения или сервисы, «Сейчас» и «Что-то не открывается?».
 
-import { isIos } from '../lib/platform';
+import { isIos, PLATFORM } from '../lib/platform';
 import { useStore } from '../lib/store';
 import type { Routing, Target } from '../lib/types';
 import { css } from './css';
@@ -27,31 +27,35 @@ export function Routes() {
   const routing = settings.routing;
   const all = routing === 'all_vpn';
   const list = settings.lists[routing];
-  const applied = () => {
-    if (store.isRunning) store.toast('Маршруты применены', undefined, 'ok');
+  const saved = (ok: boolean) => {
+    if (ok) store.toast('Настройки маршрутов сохранены', undefined, 'ok');
   };
 
-  const sites = list.filter((r) => r.target.kind === 'domain' || r.target.kind === 'ip').length;
+  const sites = list.filter((r) => r.target.kind === 'domain').length;
+  const ips = list.filter((r) => r.target.kind === 'ip').length;
   const progs = isIos ? 0 : list.filter((r) => r.target.kind === 'program').length;
-  const sum = (sites ? sites + ' ' + plural(sites, 'сайт', 'сайта', 'сайтов') : '') + (sites && progs ? ' и ' : '') + (progs ? progs + ' ' + plural(progs, 'приложение', 'приложения', 'приложений') : '');
+  const sum = [
+    sites ? sites + ' ' + plural(sites, 'сайт', 'сайта', 'сайтов') : '',
+    ips ? ips + ' IP' : '',
+    progs ? progs + ' ' + plural(progs, 'приложение', 'приложения', 'приложений') : '',
+  ].filter(Boolean).join(' · ');
   const ru = settings.russia_direct.domains || settings.russia_direct.ips;
 
   const svcOn = (id: string) => list.some((r) => r.target.kind === 'service' && r.target.value === id && r.enabled !== false && r.route === 'vpn');
   const setSvc = async (id: string, name: string, on: boolean) => {
     const t: Target = { kind: 'service', value: id };
     if (on) {
-      if (await store.routeTarget(t, true, name, true)) applied();
+      saved(await store.routeTarget(t, true, name, true));
       return;
     }
     const i = list.findIndex((r) => r.target.kind === 'service' && r.target.value === id);
     if (i >= 0) {
-      await store.setRuleEnabled(routing, i, false);
-      applied();
+      saved(await store.setRuleEnabled(routing, i, false));
     }
   };
 
   const modes: [Routing, string, string][] = [
-    ['all_vpn', 'Всё, кроме исключений', 'Российские сайты и локальная сеть — напрямую'],
+    ['all_vpn', 'Всё, кроме исключений', ru ? 'Российские сайты и локальная сеть — напрямую' : 'Локальная сеть — напрямую'],
     ['selected', 'Только выбранное', 'YouTube, Telegram и то, что добавите сами'],
   ];
 
@@ -63,6 +67,7 @@ export function Routes() {
   return (
     <div style={css('display: flex; flex-direction: column; animation: tabin .28s cubic-bezier(.2,.7,.2,1)')}>
       <H1>Маршруты</H1>
+      {settings.full_kill_switch && <p className="note">При полном Kill Switch правила прямого доступа приостановлены.</p>}
 
       <Cap>Что пускать через VPN</Cap>
       <div role="radiogroup" aria-label="Что пускать через VPN" style={css('display: flex; flex-direction: column; gap: 8px; margin-top: 8px')}>
@@ -74,7 +79,7 @@ export function Routes() {
               role="radio"
               aria-checked={a ? 'true' : 'false'}
               onClick={() => {
-                if (!a) void store.setRouting(k).then(applied);
+                if (!a) void store.setRouting(k).then(saved);
               }}
               className="rcard sq20"
               style={{ background: 'var(--surface)', boxShadow: a ? 'inset 0 0 0 1px var(--frame), 0 2px 10px rgba(0,0,0,.04)' : 'inset 0 0 0 .4px var(--line)' }}
@@ -91,22 +96,38 @@ export function Routes() {
         })}
       </div>
 
+      {PLATFORM === 'win' && (
+        <div className="sf sq20" style={css('margin-top: 16px; padding: 0 16px')}>
+          <div className="rrow">
+            <span style={css('flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px')}>
+              <span style={css('font-size: 14px; font-weight: 500')}>Браузеры через VPN</span>
+              <span className="note">{settings.mode === 'tun' ? 'Включая WebRTC в поддерживаемых браузерах' : 'Для WebRTC нужен режим VPN (TUN)'}</span>
+            </span>
+            <Switch label="Браузеры через VPN" on={!!settings.browser_vpn || !!settings.full_kill_switch} disabled={settings.mode !== 'tun' || !!settings.full_kill_switch} onChange={(v) => void store.setPrefs({ browser_vpn: v }).then(saved)} />
+          </div>
+        </div>
+      )}
+
       {all ? (
         <div style={css('animation: expandin .25s ease')}>
           <Cap>Напрямую, без VPN</Cap>
           <div className="sf sq20" style={css('margin-top: 8px; padding: 0 16px')}>
-            <div className="rrow">
-              <span style={css('flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px')}>
-                <span style={css('font-size: 14px; line-height: 18px; font-weight: 500')}>Российские сайты и сервисы</span>
-                <span style={css('font-size: 12.5px; line-height: 16px; color: var(--text2)')}>Госуслуги, банки, маркетплейсы</span>
-              </span>
-              <Switch label="Российские сайты и сервисы напрямую" on={ru} onChange={(v) => void store.setPrefs({ ru_domains: v, ru_ips: v }).then(applied)} />
-            </div>
-            <div style={css('height: .4px; background: var(--line)')} />
+            {([
+              ['ru_domains', 'Российские домены', settings.russia_direct.domains],
+              ['ru_ips', 'Российские IP-адреса', settings.russia_direct.ips],
+            ] as const).map(([key, title, enabled]) => (
+              <div key={key}>
+                <div className="rrow">
+                  <span style={css('flex: 1; min-width: 0; font-size: 14px; font-weight: 500')}>{title}</span>
+                  <Switch label={title + ' напрямую'} on={enabled} disabled={!!settings.full_kill_switch} onChange={(value) => void store.setPrefs({ [key]: value }).then(saved)} />
+                </div>
+                <div style={css('height: .4px; background: var(--line)')} />
+              </div>
+            ))}
             <RulesRow title="Мои исключения" sum={sum} onClick={() => win.openSheet('rules')} />
           </div>
           <div className="note" style={css('margin-top: 8px; padding: 0 4px')}>
-            Локальная сеть — роутер, принтер, NAS — всегда идёт напрямую.
+            {settings.full_kill_switch ? 'Полный Kill Switch блокирует прямой доступ и к локальной сети.' : 'Локальная сеть — роутер, принтер, NAS — обычно идёт напрямую.'}
           </div>
         </div>
       ) : (
@@ -116,7 +137,7 @@ export function Routes() {
             <div className="rrow" style={{ minHeight: 52 }}>
               <Letter name="З" tint="#8e8e93" size={28} radius={9} font={12} />
               <span style={css('flex: 1; font-size: 14px; font-weight: 500')}>Заблокированное в РФ</span>
-              <Switch label="Заблокированное в РФ" on={settings.blocked_preset !== false} onChange={(v) => void store.setPrefs({ blocked_preset: v }).then(applied)} />
+              <Switch label="Заблокированное в РФ" on={settings.blocked_preset !== false} onChange={(v) => void store.setPrefs({ blocked_preset: v }).then(saved)} />
             </div>
             {SVCS.map(([id, name, tint]) => (
               <div key={id}>
@@ -188,8 +209,8 @@ export function Routes() {
               <span style={css('width: 8px; height: 8px; border-radius: 50%; background: var(--text3)')} />
             </span>
             <span style={css('display: flex; flex-direction: column; gap: 2px')}>
-              <span style={css('font-size: 14px; font-weight: 600')}>VPN выключен</span>
-              <span style={css('font-size: 12.5px; color: var(--text2)')}>Сейчас весь трафик идёт напрямую</span>
+              <span style={css('font-size: 14px; font-weight: 600')}>{state.vpn === 'off' ? 'VPN выключен' : 'VPN ещё не подключён'}</span>
+              <span style={css('font-size: 12.5px; color: var(--text2)')}>Подключитесь, чтобы увидеть маршруты соединений</span>
             </span>
           </div>
         )}

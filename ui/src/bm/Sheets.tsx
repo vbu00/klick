@@ -6,13 +6,13 @@ import { errorText } from '../lib/i18n';
 import { detect as detectSource } from '../lib/source';
 import { isIos } from '../lib/platform';
 import { useStore, useTraffic } from '../lib/store';
-import type { ErrorInfo, IpColumn, IpReport, ProgramView, Rule, SpeedView } from '../lib/types';
+import type { ErrorInfo, IpColumn, IpReport, ProgramView, Route, Rule, SpeedView } from '../lib/types';
 import { css } from './css';
 import { FLAG, shortName } from './flags';
 import { TAG, appsText, connsText, metaOf, tagOf, useLive } from './live';
 import { fmtClock, liveIdOf } from './model';
 import { MI } from './paths';
-import { Letter, Sheet, SheetTitle, Seg, TINTS, tintOf } from './ui';
+import { Chevron, Letter, Sheet, SheetTitle, Seg, Switch, TINTS, tintOf } from './ui';
 import { useWin } from './win';
 
 const MONO = "ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, monospace";
@@ -599,6 +599,9 @@ function Detect({ D }: { D: { t: string; x: string; bg: string; fg: string; ic: 
 
 const isIp = (v: string) => /^[\d.]+(\/\d+)?$/.test(v) || (v.includes(':') && /^[\da-f:./]+$/i.test(v));
 
+const RULE_DIRECTIONS: [Route, string][] = [['vpn', 'Через VPN'], ['direct', 'Напрямую'], ['block', 'Блокировать']];
+const ruleDirection = Object.fromEntries(RULE_DIRECTIONS) as Record<Route, string>;
+
 export function RulesSheet() {
   const win = useWin();
   const store = useStore();
@@ -607,16 +610,32 @@ export function RulesSheet() {
   const [tab, setTab] = useState<'sites' | 'apps'>('sites');
   const [input, setInput] = useState('');
   const [fresh, setFresh] = useState('');
+  const [editing, setEditing] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [direction, setDirection] = useState<Route | null>(null);
+  const [programs, setPrograms] = useState<ProgramView[]>([]);
+  const { conns } = useLive(open && tab === 'sites');
+  useEffect(() => {
+    if (!open || tab !== 'apps') return;
+    let active = true;
+    void transport.call<ProgramView[]>('programs').then((items) => {
+      if (active) setPrograms(items);
+    }).catch(() => { if (active) setPrograms([]); });
+    return () => { active = false; };
+  }, [open, tab, transport]);
   useEffect(() => {
     if (open) {
       setInput('');
       setFresh('');
+      setEditing(undefined);
+      setDirection(null);
+      setPrograms([]);
     }
   }, [open]);
   if (!settings) return null;
   const position = settings.routing;
   const all = position === 'all_vpn';
-  const route = all ? 'direct' : 'vpn';
+  const route = direction ?? (all ? 'direct' : 'vpn');
   const list = settings.lists[position];
   const items = list
     .map((rule, index) => ({ rule, index }))
@@ -625,102 +644,154 @@ export function RulesSheet() {
     const t = r.target;
     if (t.kind === 'program') return programNames[t.value] ?? t.value.split('\\').filter(Boolean).pop()?.replace(/\.exe$/i, '') ?? t.value;
     if (t.kind === 'domain') return t.value.includes('.') ? t.value : '.' + t.value;
-    return t.value.replace(/\/(32|128)$/, '');
+    return t.value.replace(t.value.includes(':') ? /\/128$/ : /\/32$/, '');
   };
 
-  const add = async () => {
+  const run = async (action: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await action();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const query = input.trim().toLowerCase();
+  const suggestions = tab === 'apps'
+    ? programs.filter((app) => app.folder && (!query || app.name.toLowerCase().includes(query)) &&
+        !list.some((item) => item.target.kind === 'program' && item.target.value.toLowerCase() === app.folder?.toLowerCase()))
+        .map((app) => ({ label: app.name, target: { kind: 'program' as const, value: app.path } }))
+    : [...new Set(conns.map((connection) => connection.host.toLowerCase()))]
+        .filter((host) => host.includes('.') && /^[a-z0-9.-]+$/.test(host) && !isIp(host) &&
+          (!query || host.includes(query)) && !list.some((item) => item.target.kind === 'domain' && item.target.value === host))
+        .map((host) => ({ label: host, target: { kind: 'domain' as const, value: host } }));
+
+  const saveRule = async (target: Rule['target'], label: string) => {
+    if (await store.addRules(position, [{ target, route, enabled: true }])) {
+      setInput('');
+      setFresh(label);
+      store.toast('Правило сохранено', undefined, 'ok');
+    }
+  };
+
+  const add = async (browse = false) => {
     const raw = input.trim();
-    if (!raw) return;
+    if (!raw && !browse) return;
     if (tab === 'sites') {
-      const v = raw.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase();
+      const v = isIp(raw) ? raw.toLowerCase() : raw.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0].toLowerCase();
       const target = isIp(v) ? ({ kind: 'ip', value: v } as const) : ({ kind: 'domain', value: v.replace(/^\./, '') } as const);
       if (list.some((r) => r.target.kind === target.kind && r.target.value === target.value)) {
-        setInput('');
+        store.toast('Такое правило уже есть', undefined, 'warn');
         return;
       }
-      const n = await store.addRules(position, [{ target, route, enabled: true }]);
-      if (n) {
-        setInput('');
-        setFresh(target.kind === 'domain' && !target.value.includes('.') ? '.' + target.value : target.value);
-        if (store.isRunning) store.toast('Маршруты применены', undefined, 'ok');
-      }
+      await saveRule(target, target.kind === 'domain' && !target.value.includes('.') ? '.' + target.value : target.value);
       return;
     }
     // Приложение: ищем среди запущенных по названию, иначе — выбрать .exe.
     const q = raw.toLowerCase().replace(/\.exe$/, '');
-    const running = await transport.call<ProgramView[]>('programs').catch(() => [] as ProgramView[]);
+    const running = browse ? [] : await transport.call<ProgramView[]>('programs').catch(() => [] as ProgramView[]);
     const hit = running.find((p) => p.name.toLowerCase() === q || (p.path.split('\\').pop() ?? '').toLowerCase().replace(/\.exe$/, '') === q) ?? running.find((p) => p.name.toLowerCase().includes(q));
-    const path = hit?.folder ? hit.path : await transport.pickExe();
+    const path = hit?.folder ? hit.path : await transport.pickExe().catch(() => {
+      store.toast('Не удалось открыть выбор программы', undefined, 'warn');
+      return null;
+    });
     if (!path) return;
-    const n = await store.addRules(position, [{ target: { kind: 'program', value: path }, route, enabled: true }]);
-    if (n) {
-      setInput('');
-      setFresh(hit?.name ?? '');
-      if (store.isRunning) store.toast('Маршруты применены', undefined, 'ok');
-    }
+    await saveRule({ kind: 'program', value: path }, hit?.name ?? '');
   };
 
   const has = input.trim().length > 0;
   return (
-    <Sheet open={open} onClose={win.closeSheet} label={all ? 'Мои исключения' : isIos ? 'Мои сайты' : 'Мои сайты и приложения'} height={640} z={44} head={<SheetTitle title={all ? 'Мои исключения' : isIos ? 'Мои сайты' : 'Мои сайты и приложения'} sub={all ? 'Пойдут напрямую, мимо VPN' : 'Пойдут через VPN'} />}>
+    <Sheet open={open} onClose={win.closeSheet} label={all ? 'Мои исключения' : isIos ? 'Мои сайты' : 'Мои сайты и приложения'} height={640} z={44} head={<SheetTitle title={all ? 'Мои исключения' : isIos ? 'Мои сайты' : 'Мои сайты и приложения'} sub={all ? 'Новые правила идут напрямую по умолчанию' : 'Новые правила идут через VPN по умолчанию'} />}>
       {isIos ? null : (
       <Seg
         value={tab}
         anim={fadeUp('.05s', '.45s')}
         options={[
-          ['sites', 'Сайты'],
+          ['sites', 'Сайты и IP'],
           ['apps', 'Приложения'],
         ]}
         onChange={(t) => {
           setTab(t);
           setInput('');
           setFresh('');
+          setEditing(undefined);
         }}
       />
       )}
+      <Seg<Route> role="radiogroup" label="Направление нового правила" value={route} options={RULE_DIRECTIONS} onChange={setDirection} />
       <div className="sf sq12" style={{ ...css('flex: none; display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 6px 0 14px'), animation: fadeUp('.1s', '.45s') }}>
         <input
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && void add()}
-          aria-label={tab === 'sites' ? 'domain.com или .ru' : 'Название программы, например Steam'}
-          placeholder={tab === 'sites' ? 'domain.com или .ru' : 'Название программы, например Steam'}
+          onKeyDown={(e) => e.key === 'Enter' && void run(() => add())}
+          aria-label={tab === 'sites' ? 'example.com, .ru или IP/CIDR' : 'Название программы, например Steam'}
+          placeholder={tab === 'sites' ? 'example.com, .ru или IP/CIDR' : 'Название программы, например Steam'}
           style={css('flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: var(--text); font-size: 14px; font-family: inherit')}
         />
-        <button onClick={() => void add()} className="tp" style={{ ...css('height: 36px; padding: 0 14px; border: 0; border-radius: 999px; font-size: 13.5px; font-weight: 600; cursor: pointer; font-family: inherit'), background: has ? 'var(--accent)' : 'var(--fill2)', color: has ? 'var(--onAccent)' : 'var(--text3)' }}>
+        <button onClick={() => void run(() => add())} disabled={busy || !has} className="tp" style={{ ...css('height: 36px; padding: 0 14px; border: 0; border-radius: 999px; font-size: 13.5px; font-weight: 600; cursor: pointer; font-family: inherit'), background: has ? 'var(--accent)' : 'var(--fill2)', color: has ? 'var(--onAccent)' : 'var(--text3)' }}>
           Добавить
         </button>
       </div>
+      {suggestions.length > 0 && (
+        <div className="sf sq20" style={css('flex: none; padding: 4px 14px')}>
+          <div className="note" style={css('padding-top: 6px')}>{tab === 'apps' ? 'Запущенные приложения' : 'Сайты в текущих соединениях'}</div>
+          {suggestions.slice(0, 4).map(({ label, target }) => (
+            <button type="button" className="rrow" key={target.value} disabled={busy} onClick={() => void run(() => saveRule(target, label))} style={css('min-height: 36px; cursor: pointer')}>
+              <span style={css('flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap')}>{label}</span>
+              <span style={css('flex: none; color: var(--accent)')}>Добавить</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {tab === 'apps' && (
+        <button type="button" className="rrow sf sq12" disabled={busy} onClick={() => void run(() => add(true))} style={css('flex: none; min-height: 44px; padding: 0 14px; cursor: pointer')}>
+          <span style={css('flex: 1')}>Выбрать файл .exe</span>
+          <Chevron />
+        </button>
+      )}
       {items.length ? (
         <div className="sf sq20" style={{ ...css('flex: none; padding: 6px 16px'), animation: fadeUp('.15s', '.45s') }}>
           {items.map(({ rule, index }, i) => {
             const name = title(rule);
+            const key = rule.target.kind + ':' + rule.target.value;
+            const expanded = editing === key;
             return (
-              <div key={rule.target.kind + rule.target.value}>
+              <div key={key}>
                 {i > 0 ? <div style={css('height: .4px; margin-left: 44px; background: var(--line)')} /> : null}
                 <div className="rrow" style={{ minHeight: 52, animation: name === fresh || rule.target.value === fresh ? 'valPop .4s cubic-bezier(.2,.8,.2,1) both' : 'none', opacity: rule.enabled === false ? 0.5 : 1 }} title={rule.target.kind === 'program' ? rule.target.value : undefined}>
                   <Letter name={name} tint={tab === 'apps' ? tintOf(name) : TINTS[i % 6]} />
-                  <span style={css('flex: 1; min-width: 0; font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis')}>{name}</span>
-                  {rule.route !== route ? (
-                    <span className="tagc" style={{ background: rule.route === 'vpn' ? 'color-mix(in srgb, var(--accent) 14%, transparent)' : rule.route === 'block' ? 'color-mix(in srgb, var(--bad) 14%, transparent)' : 'var(--fill2)', color: rule.route === 'vpn' ? 'var(--accent)' : rule.route === 'block' ? 'var(--bad)' : 'var(--text2)' }}>
-                      {rule.route === 'vpn' ? 'VPN' : rule.route === 'block' ? 'Блок' : 'Напрямую'}
+                  <button type="button" disabled={busy} aria-label={'Изменить направление для ' + name} aria-expanded={expanded} onClick={() => setEditing(expanded ? undefined : key)}
+                    style={css('flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 0; border: 0; background: transparent; color: var(--text); text-align: left; cursor: pointer; font-family: inherit')}>
+                    <span style={css('flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px')}>
+                      <span style={css('font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis')}>{name}</span>
+                      <span style={css('font-size: 12.5px; color: var(--text2)')}>{rule.enabled === false ? 'Выключено · ' : ''}{ruleDirection[rule.route]}</span>
                     </span>
-                  ) : null}
-                  <button onClick={() => void store.removeRule(position, index)} aria-label={'Удалить ' + name} className="tp trb" style={css('flex: none; height: 30px; padding: 0 10px; margin-right: -10px; border: 0; border-radius: 999px; font-size: 13.5px; font-weight: 500; font-family: inherit; cursor: pointer')}>
+                    <Chevron />
+                  </button>
+                  <Switch label={'Включить правило ' + name} on={rule.enabled !== false} disabled={busy} onChange={(on) => void run(() => store.setRuleEnabled(position, index, on))} />
+                  <button type="button" disabled={busy} onClick={() => void run(() => store.removeRule(position, index))} aria-label={'Удалить ' + name} className="tp trb" style={css('flex: none; height: 30px; padding: 0 6px; margin-right: -6px; border: 0; border-radius: 999px; font-size: 12.5px; font-weight: 500; font-family: inherit; cursor: pointer')}>
                     Удалить
                   </button>
                 </div>
+                {expanded && (
+                  <div inert={busy} style={css('padding-bottom: 8px')}>
+                    <Seg<Route> role="radiogroup" label={'Направление для ' + name} value={rule.route} options={RULE_DIRECTIONS} onChange={(next) => {
+                      if (next !== rule.route) void run(() => store.setRuleRoute(position, index, next));
+                    }} />
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
       ) : (
         <div className="note" style={css('text-align: center; padding: 20px 0')}>
-          {tab === 'sites' ? 'Сайтов пока нет' : 'Приложений пока нет'}
+          {tab === 'sites' ? 'Правил для сайтов и IP пока нет' : 'Приложений пока нет'}
         </div>
       )}
       <div className="note" style={css('padding: 0 4px')}>
-        {tab === 'sites' ? 'Правило действует на домен и все его поддомены.' : 'Правило для программы целиком — удобно для игр и торрентов. Работает в режиме VPN (TUN).'}
+        {tab === 'sites' ? 'Домен включает поддомены. Для подсети укажите префикс CIDR.' : 'Правило для программы целиком — удобно для игр и торрентов. Работает в режиме VPN (TUN).'}
       </div>
     </Sheet>
   );

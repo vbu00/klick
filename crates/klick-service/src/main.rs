@@ -65,6 +65,7 @@ fn main() -> Result<()> {
         Cmd::Uninstall { wipe } => svc::uninstall(wipe),
         #[cfg(windows)]
         Cmd::CleanupWfp => {
+            killswitch::full::cleanup_installation()?;
             let removed = killswitch::Wfp::open()?.clear()?;
             println!("фильтров Kill Switch удалено: {removed}");
             Ok(())

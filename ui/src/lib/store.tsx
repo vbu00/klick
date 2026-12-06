@@ -226,7 +226,7 @@ export interface Store extends S {
   /** Несколько ссылок или конфигурация, вставленные текстом: служба разбирает их как файл. */
   importText(name: string, content: string): Promise<boolean>;
   setMode(mode: Mode): Promise<void>;
-  setRouting(routing: Routing): Promise<void>;
+  setRouting(routing: Routing): Promise<boolean>;
   setRussia(key: 'ru_domains' | 'ru_ips', on: boolean): Promise<void>;
   /** Экран обработал переход — забыть о нём. */
   consumeNav(): void;
@@ -235,6 +235,7 @@ export interface Store extends S {
   /** Настройки поведения и оформления: передаются только изменённые поля. */
   setPrefs(p: Preferences): Promise<boolean>;
   ksSet(enabled: boolean): Promise<void>;
+  fullKsSet(enabled: boolean): Promise<void>;
   /** Добавить программы в Kill Switch по пути к exe или папке; возвращает, сколько добавилось. */
   ksAdd(paths: string[]): Promise<number>;
   ksRemove(folder: string): Promise<void>;
@@ -244,7 +245,7 @@ export interface Store extends S {
   removeRule(position: Routing, index: number): Promise<void>;
   setRuleRoute(position: Routing, index: number, route: Route): Promise<void>;
   /** Тумблер правила: выключенное остаётся в списке. */
-  setRuleEnabled(position: Routing, index: number, enabled: boolean): Promise<void>;
+  setRuleEnabled(position: Routing, index: number, enabled: boolean): Promise<boolean>;
   /** Тумблер «через VPN» из «Сейчас в сети», трея и «Не открывается?»: правило в мой список текущего положения. */
   routeTarget(target: Target, vpn: boolean, label: string, quiet?: boolean): Promise<boolean>;
   /** Серверы подключения, на которое не переключались: посмотреть, не трогая работающий VPN. */
@@ -687,7 +688,9 @@ export function StoreProvider({ transport, children }: { transport: Transport; c
         }
       },
       setRouting: async (routing) => {
-        if (await call('set_routing', { routing }) !== undefined) await reloadSettings();
+        if (await call('set_routing', { routing }) === undefined) return false;
+        await reloadSettings();
+        return true;
       },
       setRussia: async (key, on) => {
         const settings = await call<Settings>('set_preferences', { prefs: { [key]: on } });
@@ -699,6 +702,10 @@ export function StoreProvider({ transport, children }: { transport: Transport; c
         const settings = await call<Settings>('set_preferences', { prefs });
         if (settings) dispatch({ t: 'settings', settings });
         return settings !== undefined;
+      },
+      fullKsSet: async (enabled) => {
+        if (await call<StateView>('full_kill_switch_set', { enabled }) === undefined) return;
+        await reloadSettings();
       },
       ksSet: async (enabled) => {
         const ks = await call<KillSwitch>('kill_switch_set', { enabled });
@@ -779,6 +786,7 @@ export function StoreProvider({ transport, children }: { transport: Transport; c
       setRuleEnabled: async (position, index, enabled) => {
         const list = await call<Rule[]>('list_set_enabled', { position, index, enabled });
         if (list) dispatch({ t: 'list', position, list });
+        return list !== undefined;
       },
       routeTarget: async (target, vpn, label, quiet) => {
         const st = ref.current.settings;

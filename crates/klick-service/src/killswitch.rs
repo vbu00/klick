@@ -4,6 +4,8 @@
 //! разрешить через адаптер kl!ck, разрешить внутри компьютера, разрешить локальную сеть,
 //! запретить остальное. Фильтры переживают падение службы и перезагрузку.
 
+pub mod full;
+
 use crate::win::wide;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;

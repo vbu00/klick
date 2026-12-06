@@ -5,7 +5,7 @@ use crate::core::{random_secret, CoreApi, CoreProcess};
 use crate::ipcheck::{self, Plan};
 use crate::killswitch;
 #[cfg(windows)]
-use crate::killswitch::Wfp;
+use crate::killswitch::{full, Wfp};
 use crate::logring;
 use crate::neighbors;
 #[cfg(unix)]
@@ -251,6 +251,9 @@ pub struct Engine {
     resume_on_logon: bool,
     /// Какие exe сейчас закрыты Kill Switch: по нему видно, что программа обновилась или пропала.
     ks_applied: Vec<PathBuf>,
+    #[cfg(windows)]
+    full_runtime: Option<Mutex<full::Runtime>>,
+    full_kill_switch_active: bool,
     /// Режим системного прокси: папки программ из Kill Switch, которые за этот сеанс пытались выйти
     /// мимо прокси kl!ck (и остались без сети), и с какого момента смотреть события брандмауэра.
     #[cfg(windows)]
@@ -480,6 +483,9 @@ pub fn spawn(paths: Paths, profile: Profile) -> anyhow::Result<(EngineHandle, to
         resume_on_logon,
         ks_applied: Vec::new(),
         #[cfg(windows)]
+        full_runtime: None,
+        full_kill_switch_active: false,
+        #[cfg(windows)]
         no_proxy: HashSet::new(),
         #[cfg(windows)]
         drops_since: std::time::SystemTime::now(),
@@ -585,13 +591,66 @@ fn internal(e: impl std::fmt::Display) -> ErrorInfo {
     ErrorInfo::new("service.internal")
 }
 
+#[cfg(windows)]
+fn full_wfp_error(error: anyhow::Error) -> ErrorInfo {
+    tracing::error!("Full Kill Switch WFP: {error:#}");
+    ErrorInfo::new("killswitch.full_unavailable")
+}
+
+#[cfg(windows)]
+fn full_core_config(mut cfg: Value) -> Value {
+    // All ordinary traffic, including DNS, must use the VPN group. The WFP
+    // policy independently limits the core to the pinned transport endpoints.
+    if let Some(listeners) = cfg["listeners"].as_array_mut() {
+        listeners.retain(|listener| listener["proxy"] != "DIRECT");
+    }
+    let mut rules = cfg["rules"].as_array().into_iter().flatten()
+        .filter(|rule| rule.as_str().is_some_and(|rule| {
+            let policy = rule.strip_suffix(",no-resolve").unwrap_or(rule);
+            policy.ends_with(",REJECT") || policy.ends_with(",REJECT-DROP")
+        }))
+        .cloned().collect::<Vec<_>>();
+    rules.push(json!(format!("MATCH,{VPN_GROUP}")));
+    cfg["rules"] = json!(rules);
+    if let Some(dns) = cfg["dns"].as_object_mut() {
+        for key in ["nameserver-policy", "direct-nameserver", "proxy-server-nameserver"] {
+            dns.remove(key);
+        }
+        dns.insert("nameserver".into(), json!([format!("https://1.1.1.1/dns-query#{VPN_GROUP}")]));
+    }
+    cfg
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn full_configuration_preserves_blocks_and_tunnels_everything_else() {
+    let cfg = json!({
+        "listeners": [{"proxy": "DIRECT"}, {"proxy": VPN_GROUP}],
+        "rules": ["IP-CIDR,192.168.0.0/16,DIRECT,no-resolve", "DOMAIN,bad.test,REJECT", "MATCH,DIRECT"],
+        "dns": {"nameserver-policy": {"x": "1.1.1.1"}, "direct-nameserver": ["1.1.1.1"]}
+    });
+    let config = full_core_config(cfg);
+    assert_eq!(config["rules"], json!(["DOMAIN,bad.test,REJECT", format!("MATCH,{VPN_GROUP}")]));
+    assert_eq!(config["listeners"], json!([{"proxy": VPN_GROUP}]));
+    assert!(config["dns"].get("nameserver-policy").is_none());
+    assert!(config["dns"].get("direct-nameserver").is_none());
+    assert_eq!(config["dns"]["nameserver"], json!([format!("https://1.1.1.1/dns-query#{VPN_GROUP}")]));
+}
+
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 impl Engine {
     async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
+        #[cfg(windows)]
+        self.restore_full_kill_switch();
         self.apply_killswitch().await;
+        let mut full_watchdog = {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick
+        };
         // macOS: служба перезапустилась (сбой, обновление, перезагрузка), а прокси и DNS остались
         // такими, какими их ставил kl!ck, — вернуть. Если VPN надо восстановить, он поставит их заново.
         #[cfg(unix)]
@@ -705,6 +764,10 @@ impl Engine {
                         }
                     }
                 }
+                _ = full_watchdog.tick(), if cfg!(windows) && self.settings.full_kill_switch => {
+                    #[cfg(windows)]
+                    self.watch_full_kill_switch().await;
+                }
                 _ = tokio::time::sleep_until(maintenance_at) => self.maintenance().await,
                 _ = tokio::time::sleep_until(rescan_at.unwrap_or(maintenance_at)), if rescan_at.is_some() => {
                     self.ks_rescan_at = None;
@@ -738,6 +801,9 @@ impl Engine {
                 Ok(self.view_json())
             }
             Command::SetMode { mode } => {
+                if cfg!(windows) && self.settings.full_kill_switch && mode != Mode::Tun {
+                    return Err(ErrorInfo::new("killswitch.full_requires_tun"));
+                }
                 if self.settings.mode != mode {
                     self.settings.mode = mode;
                     self.save()?;
@@ -750,6 +816,9 @@ impl Engine {
                 Ok(self.view_json())
             }
             Command::SetRouting { routing } => {
+                if cfg!(windows) && self.settings.full_kill_switch && routing != Routing::AllVpn {
+                    return Err(ErrorInfo::new("killswitch.full_requires_tun"));
+                }
                 if self.settings.routing != routing {
                     self.settings.routing = routing;
                     self.save()?;
@@ -817,6 +886,15 @@ impl Engine {
                 let rule = list.get_mut(index).ok_or_else(|| ErrorInfo::new("list.bad_index"))?;
                 rule.enabled = enabled;
                 self.lists_changed(position).await
+            }
+            Command::FullKillSwitchSet { enabled } => {
+                #[cfg(windows)]
+                return self.set_full_kill_switch(enabled);
+                #[cfg(not(windows))]
+                {
+                    let _ = enabled;
+                    Err(ErrorInfo::new("killswitch.full_unavailable"))
+                }
             }
             Command::KillSwitchSet { enabled } => {
                 self.settings.kill_switch.enabled = enabled;
@@ -1150,6 +1228,10 @@ impl Engine {
         }
         let russia_before = self.settings.russia_direct;
         let preset_before = self.settings.blocked_preset;
+        let browser_before = self.settings.browser_vpn;
+        if let Some(value) = p.browser_vpn {
+            self.settings.browser_vpn = value;
+        }
         if let Some(v) = p.blocked_preset {
             self.settings.blocked_preset = v;
         }
@@ -1188,7 +1270,7 @@ impl Engine {
             Routing::AllVpn => russia_before != self.settings.russia_direct,
             Routing::Selected => preset_before != self.settings.blocked_preset,
         };
-        if changed {
+        if changed || browser_before != self.settings.browser_vpn {
             self.reload_rules().await;
         }
         serde_json::to_value(&self.settings).map_err(internal)
@@ -1257,7 +1339,8 @@ impl Engine {
             vpn: self.vpn,
             mode: self.settings.mode,
             routing: self.settings.routing,
-            kill_switch: self.settings.kill_switch.enabled,
+            kill_switch: self.settings.kill_switch.enabled || self.full_kill_switch_active,
+            full_kill_switch_active: self.full_kill_switch_active,
             connection: active.map(|c| self.connection_view(c)),
             server: active.and_then(|c| c.selected_server.clone()),
             since: self.since,
@@ -1455,6 +1538,10 @@ impl Engine {
 
     async fn start_core(&mut self, capture: Capture) -> Result<(), ErrorInfo> {
         let result = self.launch_core(capture).await;
+        #[cfg(windows)]
+        if result.is_err() {
+            self.full_runtime = None;
+        }
         // macOS: запуск не удался — адаптер сразу отдаём стражу Kill Switch, а не ждём сторожа:
         // пока TUN ничей, pf не выпускает в интернет ни одну программу пользователя.
         #[cfg(unix)]
@@ -1496,6 +1583,19 @@ impl Engine {
                 self.server_dns = found;
             }
         }
+        #[cfg(windows)]
+        let full_peers = if self.settings.full_kill_switch {
+            self.full_runtime = None;
+            if capture != Capture::Tun {
+                return Err(ErrorInfo::new("killswitch.full_requires_tun"));
+            }
+            self.ensure_full_kill_switch()?;
+            let peers = self.full_endpoints(&conn_id)?;
+            self.set_full_runtime(&peers, None)?;
+            Some(peers)
+        } else {
+            None
+        };
         let (config_path, config) = self.write_config(&layout, capture, &conn_id)?;
         self.generation += 1;
         let generation = self.generation;
@@ -1521,6 +1621,16 @@ impl Engine {
             tracing::error!("адаптер {TUN_DEVICE} не появился за {} с", limit.as_secs());
             self.stop_core().await;
             return Err(ErrorInfo::new("core.start_failed"));
+        }
+        #[cfg(windows)]
+        if let Some(peers) = full_peers {
+            let result = crate::win::interface_luid(TUN_DEVICE)
+                .ok_or_else(|| ErrorInfo::new("killswitch.full_unavailable"))
+                .and_then(|luid| self.set_full_runtime(&peers, Some(luid)));
+            if result.is_err() {
+                self.stop_core().await;
+            }
+            result?;
         }
         Ok(())
     }
@@ -1552,6 +1662,12 @@ impl Engine {
             sets: &sets,
             server_dns: &self.server_dns,
         });
+        #[cfg(windows)]
+        let cfg = if self.settings.full_kill_switch {
+            full_core_config(cfg)
+        } else {
+            cfg
+        };
         serde_json::to_vec_pretty(&cfg).map_err(internal)
     }
 
@@ -1658,6 +1774,10 @@ impl Engine {
     }
 
     async fn stop_core(&mut self) {
+        #[cfg(windows)]
+        {
+            self.full_runtime = None;
+        }
         // macOS: DNS вернуть до остановки ядра — пока ядро живо, запросы к подменному адресу ещё отвечаются.
         #[cfg(unix)]
         self.set_dns_override(false).await;
@@ -1974,6 +2094,115 @@ impl Engine {
     }
 
     // ── Kill Switch ────────────────────────────────────────────────────────
+
+    #[cfg(windows)]
+    fn full_endpoints(&self, id: &str) -> Result<Vec<full::Endpoint>, ErrorInfo> {
+        let body = std::fs::read_to_string(self.paths.provider_file(id))
+            .map_err(|_| ErrorInfo::new("killswitch.full_endpoint"))?;
+        let peers = full::endpoints(&body);
+        if peers.is_empty() || peers.len() > 256 {
+            return Err(ErrorInfo::new("killswitch.full_endpoint"));
+        }
+        Ok(peers)
+    }
+
+    #[cfg(windows)]
+    fn ensure_full_kill_switch(&mut self) -> Result<(), ErrorInfo> {
+        let result = full::installed().and_then(|installed| if installed { Ok(()) } else { full::install() });
+        self.full_kill_switch_active = result.is_ok();
+        result.map_err(full_wfp_error)
+    }
+
+    #[cfg(windows)]
+    fn restore_full_kill_switch(&mut self) {
+        if self.profile.dev || !self.profile.wfp_allowed {
+            return;
+        }
+        if self.settings.full_kill_switch {
+            if let Err(error) = self.ensure_full_kill_switch() {
+                self.notice(&error.code, Value::Null);
+            }
+        } else if matches!(full::present(), Ok(true)) {
+            if let Err(error) = full::clear() {
+                let error = full_wfp_error(error);
+                self.notice(&error.code, Value::Null);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn watch_full_kill_switch(&mut self) {
+        if matches!(full::installed(), Ok(true)) && self.full_kill_switch_active {
+            return;
+        }
+        let was_active = self.full_kill_switch_active;
+        self.stop_core().await;
+        if let Err(error) = self.ensure_full_kill_switch() {
+            if was_active {
+                self.set_state(VpnState::Error, Some(error.code.clone()));
+                self.notice(&error.code, Value::Null);
+            }
+        } else if was_active {
+            self.set_state(VpnState::Error, Some("killswitch.full_reconnect".into()));
+        } else {
+            self.emit_state();
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_full_runtime(&mut self, peers: &[full::Endpoint], tun: Option<u64>) -> Result<(), ErrorInfo> {
+        if self.full_runtime.is_none() {
+            self.full_runtime = Some(Mutex::new(full::Runtime::open().map_err(full_wfp_error)?));
+        }
+        self.full_runtime.as_mut().and_then(|runtime| runtime.get_mut().ok())
+            .ok_or_else(|| ErrorInfo::new("killswitch.full_unavailable"))?
+            .set(&self.paths.core_exe, peers, tun).map_err(full_wfp_error)
+    }
+
+    #[cfg(windows)]
+    fn set_full_kill_switch(&mut self, enabled: bool) -> Result<Value, ErrorInfo> {
+        if self.profile.dev || !self.profile.wfp_allowed {
+            return Err(ErrorInfo::new("killswitch.full_unavailable"));
+        }
+        if self.running.is_some() {
+            return Err(ErrorInfo::new("killswitch.full_disconnect_first"));
+        }
+        if enabled {
+            if self.settings.mode != Mode::Tun || self.settings.routing != Routing::AllVpn {
+                return Err(ErrorInfo::new("killswitch.full_requires_tun"));
+            }
+            let id = self.settings.active_connection.as_deref().ok_or_else(|| ErrorInfo::new("killswitch.full_endpoint"))?;
+            self.full_endpoints(id)?;
+            let previous = self.settings.full_kill_switch;
+            self.settings.full_kill_switch = true;
+            if let Err(e) = self.save() {
+                self.settings.full_kill_switch = previous;
+                return Err(e);
+            }
+            if let Err(e) = self.ensure_full_kill_switch() {
+                self.settings.full_kill_switch = previous;
+                let _ = self.save();
+                self.emit_state();
+                return Err(e);
+            }
+        } else {
+            self.full_runtime = None;
+            let previous = self.settings.full_kill_switch;
+            self.settings.full_kill_switch = false;
+            if let Err(e) = self.save() {
+                self.settings.full_kill_switch = previous;
+                return Err(e);
+            }
+            if let Err(e) = full::clear() {
+                self.settings.full_kill_switch = previous;
+                let _ = self.save();
+                return Err(full_wfp_error(e));
+            }
+            self.full_kill_switch_active = false;
+        }
+        self.emit_state();
+        Ok(self.view_json())
+    }
 
     /// exe включённых программ Kill Switch, по папкам.
     fn ks_scan(&self) -> Vec<(String, Vec<PathBuf>)> {

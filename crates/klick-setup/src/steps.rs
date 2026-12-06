@@ -749,15 +749,23 @@ fn uninstall(req: &Request, dir: &Path, r: &mut Run) -> Result<Vec<String>, Fail
         }
         return Err(Fail::Cancelled);
     }
-    win::delete_service(SERVICE);
-    wait_service_gone(Duration::from_secs(10));
-
     r.begin(Task::Unhook);
-    // Фильтры Kill Switch живут и без службы — иначе защищённые программы остались бы без сети.
+    // Сохраняем службу и бинарник восстановления, если WFP не дал снять блокировку.
     let svc = dir.join("klick-service.exe");
     if svc.exists() {
-        let _ = win::run(&svc, &["cleanup-wfp"], Duration::from_secs(30));
+        let cleanup = win::run(&svc, &["cleanup-wfp"], Duration::from_secs(30));
+        let full_configured = std::fs::read(plan::data_dir().join("settings.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|settings| settings["full_kill_switch"] == true);
+        if !matches!(cleanup, Ok(0)) && full_configured {
+            if was_running {
+                let _ = win::start_service(SERVICE, Duration::from_secs(30));
+            }
+            return Err(fail("service.cleanup_wfp", format!("Не удалось снять фильтры Kill Switch: {cleanup:?}")));
+        }
     }
+    win::delete_service(SERVICE);
+    wait_service_gone(Duration::from_secs(10));
     restore_proxy();
 
     r.begin(Task::Driver);

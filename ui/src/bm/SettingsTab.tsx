@@ -61,7 +61,7 @@ export function SettingsTab() {
   const a = settings.appearance;
   const baseName = BASE_OPTS.find(([k]) => k === a.base)?.[1] ?? '';
   const themeName = a.theme === 'custom' ? 'Своя · ' + baseName : (THEME_OPTS.find(([k]) => k === a.theme)?.[1] ?? '');
-  const ksSub = !n ? 'Выберите программы — без VPN они останутся без сети' : tun ? 'Без VPN — без интернета: ' + n + ' ' + plural(n, 'программа', 'программы', 'программ') : 'В режиме прокси — только программы из списка';
+  const ksSub = settings.full_kill_switch ? (store.state?.full_kill_switch_active ? 'Защищён весь компьютер' : 'Полная защита недоступна') : !n ? 'Выберите программы — без VPN они останутся без сети' : tun ? 'Без VPN — без интернета: ' + n + ' ' + plural(n, 'программа', 'программы', 'программ') : 'В режиме прокси — только программы из списка';
 
   const setAuto = async (on: boolean) => {
     try {
@@ -92,7 +92,7 @@ export function SettingsTab() {
         {[
           // iOS: только VPN, Kill Switch по программам и автозапуска там нет.
           isIos ? null : <NavRow key="m" title="Способ подключения" sub={tun ? 'Весь трафик компьютера' : isMac ? 'Только программы, которые слушают macOS' : 'Только программы, которые слушают Windows'} value={tun ? 'VPN (TUN)' : 'Прокси'} onClick={() => win.openSheet('method')} />,
-          isIos ? null : <ToggleRow key="k" title="Kill Switch" sub={ksSub} on={ks.enabled} onChange={(v) => (v && !ks.programs.length ? win.open('ks') : void store.ksSet(v))} onOpen={() => win.open('ks')} />,
+          isIos ? null : <ToggleRow key="k" title="Kill Switch" sub={ksSub} on={ks.enabled || !!store.state?.full_kill_switch_active} onChange={(v) => (settings.full_kill_switch || (v && !ks.programs.length) ? win.open('ks') : void store.ksSet(v))} onOpen={() => win.open('ks')} />,
           isIos ? null : <ToggleRow key="a" title={autostartTitle} sub={`Свёрнутым в ${TRAY_NAME}, с последней подпиской`} on={!!autostart} onChange={(v) => void setAuto(v)} />,
           <ToggleRow key="u" title="Обновлять подписки сами" sub="Серверы, лимит и срок — раз в 12 часов" on={settings.auto_update} onChange={(v) => void store.setPrefs({ auto_update: v })} />,
         ]}

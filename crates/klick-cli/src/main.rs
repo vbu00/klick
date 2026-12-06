@@ -95,6 +95,9 @@ enum Cmd {
     },
     /// Настройки поведения: переключатели России, поведение при недоступном сервере, язык.
     Prefs {
+        /// Направлять поддерживаемые браузеры через VPN (Windows TUN).
+        #[arg(long)]
+        browser_vpn: Option<Toggle>,
         /// «Заблокированное в РФ — через VPN».
         #[arg(long)]
         blocked: Option<Toggle>,
@@ -139,6 +142,8 @@ enum ListOp {
 
 #[derive(Subcommand)]
 enum KsOp {
+    /// Полный Kill Switch Windows.
+    Full { state: Toggle },
     On,
     Off,
     Add { folder: String },
@@ -245,6 +250,7 @@ fn command(cmd: Cmd) -> Result<Command> {
             ListOp::Toggle { position, index, state } => Command::ListSetEnabled { position: position.into(), index, enabled: matches!(state, Toggle::On) },
         },
         Cmd::Ks { op } => match op {
+            KsOp::Full { state } => Command::FullKillSwitchSet { enabled: matches!(state, Toggle::On) },
             KsOp::On => Command::KillSwitchSet { enabled: true },
             KsOp::Off => Command::KillSwitchSet { enabled: false },
             KsOp::Add { folder } => Command::KillSwitchAdd { folder },
@@ -252,10 +258,11 @@ fn command(cmd: Cmd) -> Result<Command> {
             KsOp::Program { folder, state } => Command::KillSwitchProgram { folder, enabled: matches!(state, Toggle::On) },
             KsOp::Status => Command::KillSwitchStatus,
         },
-        Cmd::Prefs { blocked, ru_domains, ru_ips, server_down, restore, auto_update, notify, lang } => {
+        Cmd::Prefs { browser_vpn, blocked, ru_domains, ru_ips, server_down, restore, auto_update, notify, lang } => {
             let on = |t: Option<Toggle>| t.map(|t| matches!(t, Toggle::On));
             Command::SetPreferences {
                 prefs: Preferences {
+                    browser_vpn: on(browser_vpn),
                     blocked_preset: on(blocked),
                     ru_domains: on(ru_domains),
                     ru_ips: on(ru_ips),
