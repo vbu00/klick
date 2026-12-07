@@ -159,6 +159,10 @@ fn fail(code: &'static str, detail: impl Into<String>) -> Fail {
 }
 
 pub fn tasks(req: &Request, info: &Info) -> Vec<Task> {
+    tasks_for(req, info, win::is_system())
+}
+
+pub fn tasks_for(req: &Request, info: &Info, is_system: bool) -> Vec<Task> {
     match req.kind {
         Kind::Uninstall => {
             let mut t = vec![Task::StopService, Task::Unhook, Task::Driver, Task::Remove];
@@ -173,14 +177,14 @@ pub fn tasks(req: &Request, info: &Info) -> Vec<Task> {
                 t.push(Task::Stop);
             }
             t.extend([Task::Files, Task::Core]);
-            if info.old.is_some() {
+            if !is_system && info.old.is_some() {
                 t.push(Task::Old);
             }
             if kind != Kind::Install && req.wipe {
                 t.push(Task::Data);
             }
             t.push(Task::Service);
-            if migrating(req, info) {
+            if migrating_for(req, info, is_system) {
                 t.push(Task::Migrate);
             }
             t.push(Task::Shortcuts);
@@ -190,8 +194,8 @@ pub fn tasks(req: &Request, info: &Info) -> Vec<Task> {
 }
 
 /// Есть что переносить из прежней kl!ck, и человек не отказался.
-fn migrating(req: &Request, info: &Info) -> bool {
-    req.kind != Kind::Uninstall && req.keep_old && info.old.as_ref().is_some_and(|o| o.data.is_some())
+fn migrating_for(req: &Request, info: &Info, is_system: bool) -> bool {
+    !is_system && req.kind != Kind::Uninstall && req.keep_old && info.old.as_ref().is_some_and(|o| o.data.is_some())
 }
 
 struct Run<'a> {
@@ -354,16 +358,20 @@ fn install(req: &Request, info: &Info, r: &mut Run) -> Result<Vec<String>, Fail>
         return Err(undo.cancel());
     }
 
+    let is_system = win::is_system();
+
     // Подписки прежней kl!ck — прочитать, пока её данные ещё на месте.
-    let carry: Vec<migrate::Item> = if migrating(req, info) {
+    let carry: Vec<migrate::Item> = if migrating_for(req, info, is_system) {
         info.old.as_ref().and_then(|o| o.data.as_deref()).map(|d| migrate::read_old(Path::new(d))).unwrap_or_default()
     } else {
         vec![]
     };
 
-    if let Some(old) = &info.old {
-        r.begin(Task::Old);
-        notes.extend(remove_old(old));
+    if !is_system {
+        if let Some(old) = &info.old {
+            r.begin(Task::Old);
+            notes.extend(remove_old(old));
+        }
     }
 
     if upgrading && req.wipe {
@@ -388,7 +396,7 @@ fn install(req: &Request, info: &Info, r: &mut Run) -> Result<Vec<String>, Fail>
     }
 
     let (mut migrated, mut not_migrated) = (0, vec![]);
-    if migrating(req, info) {
+    if migrating_for(req, info, is_system) {
         r.begin(Task::Migrate);
         (migrated, not_migrated) = push_with_timeout(carry, Duration::from_secs(180));
     }
@@ -510,7 +518,8 @@ fn dir_size(dir: &Path) -> u64 {
         .map(|entries| {
             entries
                 .flatten()
-                .map(|e| match e.metadata() {
+                .map(|e| match std::fs::symlink_metadata(e.path()) {
+                    Ok(m) if win::is_reparse_point(&m) => 0,
                     Ok(m) if m.is_dir() => dir_size(&e.path()),
                     Ok(m) => m.len(),
                     Err(_) => 0,
@@ -611,18 +620,74 @@ fn command_exe(command: &str) -> Option<&str> {
 
 // ── Прежняя kl!ck ──────────────────────────────────────────────────────
 
-/// Убрать прежнюю kl!ck со всеми следами. Сначала — её собственным деинсталлятором (он же
-/// снимает правила Kill Switch, возвращает системный прокси и удаляет задачу автозапуска),
-/// потом — всё, что могло остаться: деинсталлятора нет, он упал или папку удаляли руками.
+const OLD_KNOWN_FILES: &[&str] = &["klick.exe", "uninstall.exe", "Uninstall kl!ck.exe", "LICENSE.txt", "THIRD_PARTY_NOTICES.md", "WebView2Loader.dll"];
+const OLD_KNOWN_BIN_FILES: &[&str] = &["mihomo.exe", "sing-box.exe", "xray.exe", "wintun.dll"];
+
+/// С повышенными правами запускаем только деинсталлятор из защищённой папки (`Program Files`) без reparse points.
+pub fn should_run_uninstaller(path: &Path, elevated: bool) -> bool {
+    !win::path_has_reparse_point(path) && (!elevated || win::under_program_files(path))
+}
+
+fn remove_known_file(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+        Ok(m) if win::is_reparse_point(&m) || m.is_dir() => true,
+        Ok(_) => remove_file_retry(path),
+    }
+}
+
+/// Удалить в пользовательской папке прежней kl!ck только известные её файлы, не трогая чужие данные и ссылки.
+pub fn clean_per_user_old_dir(dir: &Path) -> bool {
+    if win::path_has_reparse_point(dir) {
+        return true;
+    }
+    let mut ok = true;
+    for name in OLD_KNOWN_FILES {
+        ok &= remove_known_file(&dir.join(name));
+    }
+    let bin = dir.join("bin");
+    if let Ok(m) = std::fs::symlink_metadata(&bin) {
+        if m.is_dir() && !win::is_reparse_point(&m) {
+            for name in OLD_KNOWN_BIN_FILES {
+                ok &= remove_known_file(&bin.join(name));
+            }
+            let _ = std::fs::remove_dir(&bin);
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+    ok
+}
+
+/// Убрать прежнюю kl!ck со всеми следами. Сначала — её собственным деинсталлятором из `Program Files`
+/// (если процесс не `SYSTEM`), потом — известные файлы в проверенных папках и следы в реестре.
 fn remove_old(old: &Old) -> Vec<String> {
+    if win::is_system() {
+        return Vec::new();
+    }
     let mut notes = Vec::new();
-    let dirs: Vec<PathBuf> = old.dirs.iter().map(PathBuf::from).collect();
-    win::kill_under(&dirs);
+    let elevated = win::is_elevated();
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let mut system_dirs = Vec::new();
+    let mut per_user_dirs = Vec::new();
+    for raw in &old.dirs {
+        let p = Path::new(raw);
+        if win::under_program_files(p) && !win::path_has_reparse_point(p) {
+            system_dirs.push(p.to_path_buf());
+        } else if let Some(valid) = local_app_data.as_deref().and_then(|l| plan::validate_per_user_install_location(p, l)) {
+            per_user_dirs.push(valid);
+        }
+    }
+
+    win::kill_under(&system_dirs);
+    win::kill_named_under(&per_user_dirs, &["klick.exe", "mihomo.exe"]);
 
     if let Some(u) = old.uninstaller.as_deref().map(PathBuf::from) {
-        if let Some(parent) = u.parent() {
-            // `_?=` — ждать, пока закончит, а не копировать себя во временную папку; без кавычек.
-            let _ = win::run_raw(&u, &format!("/S _?={}", parent.display()), Duration::from_secs(120));
+        if should_run_uninstaller(&u, elevated) {
+            if let Some(parent) = u.parent() {
+                // `_?=` — ждать, пока закончит, а не копировать себя во временную папку; без кавычек.
+                let _ = win::run_raw(&u, &format!("/S _?={}", parent.display()), Duration::from_secs(120));
+            }
         }
     }
 
@@ -635,20 +700,27 @@ fn remove_old(old: &Old) -> Vec<String> {
     if win::run(&schtasks, &["/Query", "/TN", plan::OLD_TASK], Duration::from_secs(10)).is_ok_and(|c| c == 0) {
         let _ = win::run(&schtasks, &["/Delete", "/TN", plan::OLD_TASK, "/F"], Duration::from_secs(10));
     }
-    if let Some(data) = plan::old_data() {
+    if let Some(data) = plan::old_data().filter(|d| !win::path_has_reparse_point(d)) {
         restore_old_proxy(&data);
     }
 
-    remove_links_into(&dirs);
-    forget_tray_icons(&dirs);
+    let mut all_dirs = system_dirs.clone();
+    all_dirs.extend(per_user_dirs.iter().cloned());
+    remove_links_into(&all_dirs);
+    forget_tray_icons(&all_dirs);
     win::delete_key(HKEY_CURRENT_USER, &format!(r"{NOTIFY_SETTINGS}\com.vbu00.klick"));
 
-    for d in &dirs {
+    for d in &system_dirs {
         if !win::remove_tree(d) {
             notes.push("note.reboot".into());
         }
     }
-    if let Some(data) = plan::old_data().filter(|d| d.exists()) {
+    for d in &per_user_dirs {
+        if !clean_per_user_old_dir(d) {
+            notes.push("note.reboot".into());
+        }
+    }
+    if let Some(data) = plan::old_data().filter(|d| d.exists() && !win::path_has_reparse_point(d)) {
         // Окно прежней kl!ck только что закрыли — WebView2 держит свои файлы ещё пару секунд.
         if !win::remove_tree(&data) {
             notes.push("note.reboot".into());
@@ -853,8 +925,11 @@ fn restore_proxy() {
 /// Папку программы — целиком, если это точно она; иначе только свои файлы. `false` — что-то
 /// удалится только после перезагрузки.
 fn remove_program(dir: &Path) -> bool {
-    if !dir.exists() {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
         return true;
+    };
+    if win::is_reparse_point(&dir_meta) || !dir_meta.is_dir() {
+        return false;
     }
     let whole = safe_to_remove(dir);
     // Копия установщика бывает занята: удаление запустили из неё, и она ждёт, чем кончится.
@@ -868,8 +943,13 @@ fn remove_program(dir: &Path) -> bool {
     } else {
         ["klick.exe", "klick-service.exe", "resources"].iter().map(|n| dir.join(n)).collect()
     };
-    for p in entries.iter().filter(|p| **p != setup && p.exists()) {
-        if p.is_dir() {
+    for p in entries.iter().filter(|p| **p != setup) {
+        let Ok(meta) = std::fs::symlink_metadata(p) else { continue };
+        if win::is_reparse_point(&meta) {
+            gone = false;
+            continue;
+        }
+        if meta.is_dir() {
             gone &= win::remove_tree(p);
         } else if !remove_file_retry(p) {
             win::delete_on_reboot(p);
@@ -1009,5 +1089,65 @@ mod tests {
         assert_eq!(seen[0], (0, 0.0, 25.0 / total * 100.0));
         assert!((seen[1].1 - 12.5 / total * 100.0).abs() < 1e-9);
         assert_eq!(seen.last().unwrap(), &(2, 100.0, 100.0));
+    }
+
+    #[test]
+    fn system_skips_old_and_migrate_even_when_old_present() {
+        let mut with_data = info(true);
+        with_data.old.as_mut().unwrap().data = Some(r"C:\Users\x\AppData\Local\com.vbu00.klick".into());
+        let t_sys = tasks_for(&req(Kind::Update, false), &with_data, true);
+        assert!(!t_sys.contains(&Task::Old));
+        assert!(!t_sys.contains(&Task::Migrate));
+        let t_user = tasks_for(&req(Kind::Update, false), &with_data, false);
+        assert!(t_user.contains(&Task::Old));
+        assert!(t_user.contains(&Task::Migrate));
+    }
+
+    #[test]
+    fn elevated_uninstaller_rejects_user_writable_paths() {
+        let pf = std::env::var("ProgramW6432").unwrap();
+        assert!(should_run_uninstaller(Path::new(&format!(r"{pf}\kl!ck\uninstall.exe")), true));
+        assert!(!should_run_uninstaller(Path::new(r"C:\Users\alice\AppData\Local\Programs\kl!ck\uninstall.exe"), true));
+        assert!(!should_run_uninstaller(Path::new(r"C:\Temp\evil.exe"), true));
+    }
+
+    #[test]
+    fn clean_per_user_old_dir_removes_only_known_files() {
+        let base = std::env::temp_dir().join(format!("klick-clean-user-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("kl!ck");
+        let bin = dir.join("bin");
+        let target = base.join("target");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+
+        std::fs::write(dir.join("klick.exe"), b"exe").unwrap();
+        std::fs::write(dir.join("uninstall.exe"), b"uninst").unwrap();
+        std::fs::write(bin.join("mihomo.exe"), b"core").unwrap();
+        std::fs::write(dir.join("unrelated.txt"), b"keep me").unwrap();
+        std::fs::write(target.join("secret.txt"), b"do not touch").unwrap();
+
+        assert!(clean_per_user_old_dir(&dir));
+        assert!(!dir.join("klick.exe").exists());
+        assert!(!dir.join("uninstall.exe").exists());
+        assert!(!bin.join("mihomo.exe").exists());
+        assert!(dir.join("unrelated.txt").exists(), "чужой файл не должен удаляться");
+        assert!(target.join("secret.txt").exists());
+
+        // Если bin — junction на чужую папку, clean_per_user_old_dir не переходит по ней.
+        let bin_junc = dir.join("bin");
+        std::fs::write(target.join("mihomo.exe"), b"keep core").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&bin_junc)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(clean_per_user_old_dir(&dir));
+        assert!(target.join("mihomo.exe").exists(), "цель junction bin не должна пострадать");
+
+        let _ = std::fs::remove_dir(&bin_junc);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

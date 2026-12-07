@@ -89,8 +89,20 @@ fn relaunch_from_temp(args: &Args) -> Option<i32> {
         eprintln!("запустите установщик не из папки программы: {}", installed.path);
         return Some(2);
     }
-    let tmp = std::env::temp_dir().join(format!("klick-setup-{}.exe", std::process::id()));
-    std::fs::copy(&me, &tmp).ok()?;
+    let tmp_dir = match win::secure_temp_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            attach_console();
+            eprintln!("не удалось подготовить защищённую временную папку: {e}");
+            return Some(1);
+        }
+    };
+    let tmp = tmp_dir.join(format!("klick-setup-{}.exe", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut src = std::fs::File::open(&me).ok()?;
+    let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).ok()?;
+    std::io::copy(&mut src, &mut dst).ok()?;
+    drop(dst);
     let mut cmd = Command::new(&tmp);
     cmd.args(std::env::args_os().skip(1)).arg("--temp-copy");
     if args.silent {
@@ -109,8 +121,7 @@ fn remove_self_later(webview: Option<&Path>) {
         items.push(w.to_path_buf());
     }
     if let Ok(me) = std::env::current_exe() {
-        // TEMP бывает записан коротким именем (C:\Users\ABCD~1\…) — сравниваем полные пути.
-        let in_temp = match (std::fs::canonicalize(&me), std::fs::canonicalize(std::env::temp_dir())) {
+        let in_temp = match (std::fs::canonicalize(&me), win::secure_temp_dir().ok().and_then(|d| std::fs::canonicalize(d).ok())) {
             (Ok(exe), Ok(temp)) => exe.starts_with(temp),
             _ => false,
         };
@@ -302,8 +313,16 @@ fn window(args: &Args) -> i32 {
     } else {
         "install"
     };
-    // Данные WebView2 — во временной папке: установщик не оставляет следов в профиле.
-    let webview = std::env::temp_dir().join(format!("klick-setup-webview-{}", std::process::id()));
+    // Данные WebView2 — в защищённой временной папке: установщик не оставляет следов в профиле
+    // и не доверяет пользовательскому %TEMP%.
+    let tmp_dir = match win::secure_temp_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            webview2::tell(&format!("Не удалось подготовить защищённую временную папку: {e}"));
+            return 1;
+        }
+    };
+    let webview = tmp_dir.join(format!("klick-setup-webview-{}", std::process::id()));
     let data = webview.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

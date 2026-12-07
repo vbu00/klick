@@ -1,19 +1,40 @@
 //! Системные мелочи установщика: реестр, ярлыки, процессы, запуск, права на папку, место на диске.
 
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SUCCESS, HGLOBAL};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, LocalFree, BOOL, ERROR_ALREADY_EXISTS, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SUCCESS, HANDLE, HGLOBAL, HLOCAL, HWND,
+    INVALID_HANDLE_VALUE, LUID,
+};
 use windows::Win32::Networking::WinInet::{
     InternetQueryOptionW, InternetSetOptionW, INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN,
     INTERNET_PER_CONN_AUTOCONFIG_URL, INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_FLAGS_UI, INTERNET_PER_CONN_OPTIONW, INTERNET_PER_CONN_OPTIONW_0,
     INTERNET_PER_CONN_OPTION_LISTW, INTERNET_PER_CONN_PROXY_BYPASS, INTERNET_PER_CONN_PROXY_SERVER,
 };
 pub use windows::Win32::Networking::WinInet::{PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT};
+use windows::Win32::Security::Cryptography::{CertGetNameStringW, CERT_NAME_ATTR_TYPE, szOID_ORGANIZATION_NAME};
+use windows::Win32::Security::WinTrust::{
+    WinVerifyTrust, WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WINTRUST_ACTION_GENERIC_VERIFY_V2,
+    WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, IsWellKnownSid, LookupPrivilegeValueW, TokenElevation,
+    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::Storage::FileSystem::{
+    CreateDirectoryW, CreateFileW, GetDiskFreeSpaceExW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING,
+};
 use windows::core::PROPVARIANT;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
@@ -26,8 +47,8 @@ use windows::Win32::System::Services::{
     SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP, SERVICE_STOPPED,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    PROCESS_SYNCHRONIZE,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
@@ -211,13 +232,34 @@ pub fn running_under(dirs: &[PathBuf]) -> bool {
 /// Процесс из этих папок, который надо остановить. Копии установщика не трогаем: из копии
 /// в папке программы запускают удаление, и она ждёт свою временную копию.
 fn stoppable(pid: u32, me: u32, dirs: &[PathBuf]) -> bool {
+    stoppable_named(pid, me, dirs, None)
+}
+
+fn stoppable_named(pid: u32, me: u32, dirs: &[PathBuf], names: Option<&[&str]>) -> bool {
     pid != me
         && pid > 4
-        && process_path(pid).is_some_and(|p| under(&p, dirs) && !Path::new(&p).file_name().is_some_and(|n| n.eq_ignore_ascii_case("klick-setup.exe")))
+        && process_path(pid).is_some_and(|p| {
+            let path = Path::new(&p);
+            let is_setup = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("klick-setup.exe"));
+            let name_ok = names.is_none_or(|allowed| path.file_name().is_some_and(|n| allowed.iter().any(|a| n.eq_ignore_ascii_case(a))));
+            under(&p, dirs) && !is_setup && name_ok
+        })
 }
 
 /// Завершить все процессы, запущенные из этих папок (окно kl!ck, ядро), кроме установщика.
 pub fn kill_under(dirs: &[PathBuf]) -> usize {
+    kill_matching(dirs, None)
+}
+
+/// Завершить только известные процессы (`names`) из указанных папок.
+pub fn kill_named_under(dirs: &[PathBuf], names: &[&str]) -> usize {
+    if dirs.is_empty() || names.is_empty() {
+        return 0;
+    }
+    kill_matching(dirs, Some(names))
+}
+
+fn kill_matching(dirs: &[PathBuf], names: Option<&[&str]>) -> usize {
     let me = std::process::id();
     let mut killed = 0;
     unsafe {
@@ -226,7 +268,7 @@ pub fn kill_under(dirs: &[PathBuf]) -> usize {
         let mut ok = Process32FirstW(snap, &mut entry).is_ok();
         while ok {
             let pid = entry.th32ProcessID;
-            if stoppable(pid, me, dirs) {
+            if stoppable_named(pid, me, dirs, names) {
                 if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
                     if TerminateProcess(h, 1).is_ok() {
                         killed += 1;
@@ -484,6 +526,33 @@ pub fn delete_service(name: &str) -> bool {
 
 // ── Файлы ──────────────────────────────────────────────────────────────
 
+/// Метаданные показывают точку повторного анализа (junction, symlink, mount point).
+pub fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 || meta.file_type().is_symlink()
+}
+
+/// Есть ли точка повторного анализа (или `..`) в любом компоненте пути от корня до листа.
+pub fn path_has_reparse_point(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => return true,
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if is_reparse_point(&meta) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Удалить при следующей перезагрузке: файл занят и сейчас не удаляется.
 pub fn delete_on_reboot(path: &Path) {
     let w = wide(&path.to_string_lossy());
@@ -492,34 +561,109 @@ pub fn delete_on_reboot(path: &Path) {
     }
 }
 
-/// Удалить папку целиком. Файл бывает занят ещё секунду после завершения процесса —
-/// поэтому несколько попыток; что так и не удалилось, Windows уберёт при перезагрузке.
+/// Удалить папку целиком, не переходя по точкам повторного анализа (junction/symlink).
+/// Файл бывает занят ещё секунду после завершения процесса — поэтому несколько попыток;
+/// что так и не удалилось (кроме пропущенных reparse points), Windows уберёт при перезагрузке.
 /// `true` — папки больше нет.
 pub fn remove_tree(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(m) if is_reparse_point(&m) => return false,
+        Ok(_) => {}
+    }
     for _ in 0..10 {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => return true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-            Err(_) => std::thread::sleep(Duration::from_millis(300)),
+        let mut skipped_reparse = false;
+        let mut retryable = false;
+        if remove_tree_inner(dir, &mut skipped_reparse, &mut retryable) {
+            return true;
         }
+        if !retryable {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
     schedule_tree(dir);
     false
 }
 
+fn remove_tree_inner(path: &Path, skipped_reparse: &mut bool, retryable: &mut bool) -> bool {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => {
+            *retryable = true;
+            return false;
+        }
+    };
+    if is_reparse_point(&meta) {
+        *skipped_reparse = true;
+        return false;
+    }
+    if !meta.is_dir() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => {
+                *retryable = true;
+                false
+            }
+        };
+    }
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => {
+            *retryable = true;
+            return false;
+        }
+    };
+    let mut ok = true;
+    for e in entries.flatten() {
+        ok &= remove_tree_inner(&e.path(), skipped_reparse, retryable);
+    }
+    if !ok {
+        return false;
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => {
+            *retryable = true;
+            false
+        }
+    }
+}
+
 /// Сначала файлы, потом папки: при перезагрузке Windows удаляет в том же порядке.
-fn schedule_tree(dir: &Path) {
+/// Точки повторного анализа пропускаются без рекурсии и без планирования цели.
+fn schedule_tree(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
+    if is_reparse_point(&meta) {
+        return true;
+    }
+    if !meta.is_dir() {
+        delete_on_reboot(dir);
+        return false;
+    }
+    let mut skipped_reparse = false;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let p = e.path();
-            if p.is_dir() {
-                schedule_tree(&p);
+            let Ok(em) = std::fs::symlink_metadata(&p) else { continue };
+            if is_reparse_point(&em) {
+                skipped_reparse = true;
+            } else if em.is_dir() {
+                skipped_reparse |= schedule_tree(&p);
             } else {
                 delete_on_reboot(&p);
             }
         }
     }
-    delete_on_reboot(dir);
+    if !skipped_reparse {
+        delete_on_reboot(dir);
+    }
+    skipped_reparse
 }
 
 /// Переименовать папку; сразу после остановки процессов файлы бывают ещё заняты.
@@ -640,6 +784,287 @@ pub fn under_program_files(dir: &Path) -> bool {
         .any(|pf| d.starts_with(&format!("{}\\", pf.trim_end_matches('\\').to_lowercase())))
 }
 
+/// Повышены ли права текущего процесса (Администратор или SYSTEM).
+pub fn is_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+/// Работает ли процесс от имени `NT AUTHORITY\SYSTEM` (`S-1-5-18`), например при тихом автообновлении.
+pub fn is_system() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        let res = if len > 0 {
+            let mut buf = vec![0u8; len as usize];
+            if GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as *mut std::ffi::c_void), len, &mut len).is_ok() {
+                let user = &*(buf.as_ptr() as *const TOKEN_USER);
+                !user.User.Sid.is_invalid() && IsWellKnownSid(user.User.Sid, WinLocalSystemSid).as_bool()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let _ = CloseHandle(token);
+        res
+    }
+}
+
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn enable_take_ownership() {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).is_err() {
+            return;
+        }
+        let _tg = HandleGuard(token);
+        let name = wide("SeTakeOwnershipPrivilege");
+        let mut luid = LUID::default();
+        if LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(name.as_ptr()), &mut luid).is_err() {
+            return;
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+        };
+        let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+    }
+}
+
+/// Создать или проверить папку с правами только для `SYSTEM` и администраторов (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`).
+/// Защищает от предсоздания папки или подмены через junction обычным пользователем.
+pub fn ensure_admin_only_dir(dir: &Path) -> Result<(), String> {
+    let sddl_str = if is_system() {
+        "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    } else {
+        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    };
+    let sddl = wide(sddl_str);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)
+            .map_err(|e| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW: {e}"))?;
+    }
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = LocalFree(HLOCAL(self.0 .0));
+                }
+            }
+        }
+    }
+    let _sd_guard = SdGuard(sd);
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: BOOL(0),
+    };
+    let wdir = wide(&dir.to_string_lossy());
+    let created = unsafe { CreateDirectoryW(PCWSTR(wdir.as_ptr()), Some(&sa)) };
+    match created {
+        Ok(()) => return Ok(()),
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+
+    // Папка уже есть — открываем без перехода по reparse point и проверяем/ставим владельца и DACL.
+    // READ_CONTROL (0x20000) | WRITE_DAC (0x40000) | WRITE_OWNER (0x80000)
+    enable_take_ownership();
+    let access = FILE_READ_ATTRIBUTES.0 | 0x000E_0000;
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wdir.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0),
+            None,
+        )
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+    };
+    let _hg = HandleGuard(handle);
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        GetFileInformationByHandle(handle, &mut info).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(format!("{} является точкой повторного анализа", dir.display()));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+        return Err(format!("{} не является папкой", dir.display()));
+    }
+
+    unsafe {
+        let mut cur_owner = PSID::default();
+        let mut cur_sd = PSECURITY_DESCRIPTOR::default();
+        let rc = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut cur_owner), None, None, None, Some(&mut cur_sd));
+        let owner_ok = rc.is_ok()
+            && !cur_owner.is_invalid()
+            && (IsWellKnownSid(cur_owner, WinLocalSystemSid).as_bool() || IsWellKnownSid(cur_owner, WinBuiltinAdministratorsSid).as_bool());
+        if !cur_sd.0.is_null() {
+            let _ = LocalFree(HLOCAL(cur_sd.0));
+        }
+
+        let mut want_owner = PSID::default();
+        let mut owner_defaulted = BOOL(0);
+        GetSecurityDescriptorOwner(sd, &mut want_owner, &mut owner_defaulted)
+            .map_err(|e| format!("GetSecurityDescriptorOwner: {e}"))?;
+
+        let mut present = BOOL(0);
+        let mut dacl_defaulted = BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut dacl_defaulted)
+            .map_err(|e| format!("GetSecurityDescriptorDacl: {e}"))?;
+
+        let mut sec_info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        if !owner_ok {
+            sec_info |= OWNER_SECURITY_INFORMATION;
+        }
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            sec_info,
+            if owner_ok { PSID::default() } else { want_owner },
+            PSID::default(),
+            Some(dacl),
+            None,
+        )
+        .ok()
+        .map_err(|e| format!("SetSecurityInfo {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Защищённая временная папка установщика (`ProgramData\klick\setup-tmp`): писать могут только
+/// `SYSTEM` и администраторы, что исключает подмену файлов через пользовательский `%TEMP%`.
+pub fn secure_temp_dir() -> Result<PathBuf, String> {
+    let base = crate::plan::data_dir();
+    if path_has_reparse_point(&base) {
+        return Err(format!("{} содержит точку повторного анализа", base.display()));
+    }
+    ensure_admin_only_dir(&base)?;
+    let tmp = base.join("setup-tmp");
+    if path_has_reparse_point(&tmp) {
+        return Err(format!("{} содержит точку повторного анализа", tmp.display()));
+    }
+    ensure_admin_only_dir(&tmp)?;
+    Ok(tmp)
+}
+
+/// Нативная проверка Authenticode-подписи (`WinVerifyTrust`) и организации издателя (`Microsoft Corporation`)
+/// по открытому дескриптору файла.
+pub fn verify_microsoft_signature(path: &Path, file: &std::fs::File) -> Result<(), String> {
+    let wpath = wide(&path.to_string_lossy());
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wpath.as_ptr()),
+        hFile: HANDLE(file.as_raw_handle() as _),
+        ..Default::default()
+    };
+    let mut trust_data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file_info },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    struct StateGuard<'a> {
+        action: &'a mut windows::core::GUID,
+        data: &'a mut WINTRUST_DATA,
+    }
+    impl Drop for StateGuard<'_> {
+        fn drop(&mut self) {
+            if !self.data.hWVTStateData.is_invalid() && !self.data.hWVTStateData.0.is_null() {
+                self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+                unsafe {
+                    let _ = WinVerifyTrust(HWND(INVALID_HANDLE_VALUE.0), self.action, self.data as *mut _ as *mut _);
+                }
+            }
+        }
+    }
+
+    let status = unsafe { WinVerifyTrust(HWND(INVALID_HANDLE_VALUE.0), &mut action, &mut trust_data as *mut _ as *mut _) };
+    let _guard = StateGuard { action: &mut action, data: &mut trust_data };
+    if status != 0 {
+        return Err(format!("WinVerifyTrust вернул 0x{:08x}", status as u32));
+    }
+    unsafe {
+        let prov_data = WTHelperProvDataFromStateData(_guard.data.hWVTStateData);
+        if prov_data.is_null() {
+            return Err("нет данных проверки подписи".into());
+        }
+        let signer = WTHelperGetProvSignerFromChain(prov_data, 0, false, 0);
+        if signer.is_null() {
+            return Err("нет подписывающего сертификата".into());
+        }
+        let prov_cert = WTHelperGetProvCertFromChain(signer, 0);
+        if prov_cert.is_null() || (*prov_cert).pCert.is_null() {
+            return Err("нет листового сертификата".into());
+        }
+        let cert = (*prov_cert).pCert;
+        let len = CertGetNameStringW(Some(cert as *const _), CERT_NAME_ATTR_TYPE, 0, Some(szOID_ORGANIZATION_NAME.as_ptr() as *const _), PWSTR::null(), 0);
+        if len <= 1 {
+            return Err("в сертификате не указана организация".into());
+        }
+        let mut buf = vec![0u16; len as usize];
+        let copied = CertGetNameStringW(
+            Some(cert as *const _),
+            CERT_NAME_ATTR_TYPE,
+            0,
+            Some(szOID_ORGANIZATION_NAME.as_ptr() as *const _),
+            PWSTR(buf.as_mut_ptr()),
+            len,
+        );
+        if copied <= 1 {
+            return Err("не удалось прочитать организацию сертификата".into());
+        }
+        let org = String::from_utf16_lossy(&buf[..(copied as usize - 1)]);
+        if org != "Microsoft Corporation" {
+            return Err(format!("неожиданный издатель подписи: {org}"));
+        }
+    }
+    Ok(())
+}
+
 // ── Прокси пользователя ────────────────────────────────────────────────
 
 /// Настройки прокси подключения «по локальной сети» (Wi-Fi, Ethernet), как их видит WinINet.
@@ -745,5 +1170,49 @@ mod tests {
         assert_eq!(expand_known_folder(r"C:\Apps\klick\klick.exe"), r"C:\Apps\klick\klick.exe");
         assert!(inside(Path::new(&format!(r"{pf}\kl!ck\klick.exe")), Path::new(&format!(r"{pf}\KL!CK"))));
         assert!(!inside(Path::new(&format!(r"{pf}\klickx\klick.exe")), Path::new(&format!(r"{pf}\klick"))));
+    }
+
+    #[test]
+    fn remove_tree_skips_junction_reparse_point() {
+        let base = std::env::temp_dir().join(format!("klick-reparse-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let target = base.join("target");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(root.join("normal.txt"), b"ok").unwrap();
+        std::fs::write(target.join("keep.txt"), b"secret").unwrap();
+
+        let junc = root.join("link");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        assert!(path_has_reparse_point(&junc));
+
+        assert!(!remove_tree(&root));
+        assert!(!root.join("normal.txt").exists(), "обычный файл должен удалиться");
+        assert!(target.join("keep.txt").exists(), "цель junction не должна пострадать");
+
+        // Если сам корень — junction, remove_tree тоже не трогает цель.
+        assert!(!remove_tree(&junc));
+        assert!(target.join("keep.txt").exists(), "цель при прямом вызове на junction не должна пострадать");
+
+        // Удаляем только саму точку соединения, затем чистим временную папку теста.
+        let _ = std::fs::remove_dir(&junc);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unsigned_file_fails_microsoft_signature_check() {
+        let path = std::env::temp_dir().join(format!("klick-sig-test-{}.exe", std::process::id()));
+        std::fs::write(&path, b"not a signed pe").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(verify_microsoft_signature(&path, &file).is_err());
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }
