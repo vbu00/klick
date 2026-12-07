@@ -3,7 +3,7 @@
 
 use crate::win::{self, Key, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 pub const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\klick";
@@ -98,28 +98,128 @@ fn relation(installed: &str) -> &'static str {
     }
 }
 
+/// Можно ли читать и запускать `UninstallString` из `HKCU`: при повышенных правах — никогда.
+pub fn should_use_hkcu_uninstaller(elevated: bool) -> bool {
+    !elevated
+}
+
+/// Нужно ли искать и удалять прежнюю kl!ck: под учётной записью `SYSTEM` (тихое автообновление) — нет.
+pub fn should_detect_old(is_system: bool) -> bool {
+    !is_system
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// Проверить `InstallLocation` пользовательской прежней установки kl!ck:
+/// путь должен быть каноническим строго внутри `%LOCALAPPDATA%\Programs` и не содержать точек повторного анализа.
+pub fn validate_per_user_install_location(loc: &Path, local_app_data: &Path) -> Option<PathBuf> {
+    if loc.components().any(|c| matches!(c, Component::ParentDir)) || local_app_data.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    if win::path_has_reparse_point(local_app_data) {
+        return None;
+    }
+    let programs = local_app_data.join("Programs");
+    if win::path_has_reparse_point(&programs) || win::path_has_reparse_point(loc) {
+        return None;
+    }
+    let canon_programs = strip_verbatim(std::fs::canonicalize(&programs).ok()?);
+    let canon_loc = strip_verbatim(std::fs::canonicalize(loc).ok()?);
+    if win::path_has_reparse_point(&canon_loc) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&canon_loc).ok()?;
+    if !meta.is_dir() || win::is_reparse_point(&meta) {
+        return None;
+    }
+    if !win::inside(&canon_loc, &canon_programs) {
+        return None;
+    }
+    Some(canon_loc)
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.iter().any(|x| x.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy())) {
+        dirs.push(dir);
+    }
+}
+
 fn old() -> Option<Old> {
+    old_with(win::is_elevated(), win::is_system())
+}
+
+fn old_with(elevated: bool, is_system: bool) -> Option<Old> {
+    if !should_detect_old(is_system) {
+        return None;
+    }
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut version = None;
     let mut uninstaller = None;
-    // Обычно она стояла на всех пользователей (HKLM); ранние сборки — только на одного (HKCU).
-    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-        let Some(k) = Key::open(root, OLD_UNINSTALL_KEY) else { continue };
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+
+    if let Some(k) = Key::open(HKEY_LOCAL_MACHINE, OLD_UNINSTALL_KEY) {
         version = version.or_else(|| k.string("DisplayVersion"));
         if let Some(loc) = k.string("InstallLocation") {
-            dirs.push(PathBuf::from(loc.trim_matches('"')));
+            let p = PathBuf::from(loc.trim_matches('"'));
+            if p.exists() && !win::path_has_reparse_point(&p) && win::under_program_files(&p) {
+                push_unique_dir(&mut dirs, p);
+            }
         }
-        uninstaller = uninstaller.or_else(|| k.string("UninstallString").map(|u| u.trim_matches('"').to_string()).filter(|u| Path::new(u).exists()));
+        uninstaller = k
+            .string("UninstallString")
+            .map(|u| u.trim_matches('"').to_string())
+            .filter(|u| {
+                let p = Path::new(u);
+                p.exists() && !win::path_has_reparse_point(p) && win::under_program_files(p)
+            });
     }
+
+    // Пользовательская установка (HKCU): никогда не запускаем HKCU UninstallString с повышенными правами,
+    // а InstallLocation принимаем только внутри %LOCALAPPDATA%\Programs без точек повторного анализа.
+    if let Some(k) = Key::open(HKEY_CURRENT_USER, OLD_UNINSTALL_KEY) {
+        version = version.or_else(|| k.string("DisplayVersion"));
+        if let Some(loc) = k.string("InstallLocation") {
+            let raw = PathBuf::from(loc.trim_matches('"'));
+            if let Some(valid) = local_app_data.as_deref().and_then(|l| validate_per_user_install_location(&raw, l)) {
+                push_unique_dir(&mut dirs, valid);
+            }
+        }
+        if should_use_hkcu_uninstaller(elevated) && uninstaller.is_none() {
+            uninstaller = k
+                .string("UninstallString")
+                .map(|u| u.trim_matches('"').to_string())
+                .filter(|u| {
+                    let p = Path::new(u);
+                    p.exists() && !win::path_has_reparse_point(p)
+                });
+        }
+    }
+
     let pf = std::env::var_os("ProgramW6432").map(PathBuf::from).unwrap_or_else(|| "C:\\Program Files".into());
-    let local = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("kl!ck"));
-    for d in [Some(pf.join("kl!ck")), Some(PathBuf::from(r"C:\Programs\kl!ck")), local].into_iter().flatten() {
-        if d.join("klick.exe").exists() && !dirs.iter().any(|x| x.to_string_lossy().eq_ignore_ascii_case(&d.to_string_lossy())) {
-            dirs.push(d);
+    let pf_old = pf.join("kl!ck");
+    if pf_old.join("klick.exe").exists() && !win::path_has_reparse_point(&pf_old) {
+        push_unique_dir(&mut dirs, pf_old);
+    }
+    if let Some(local) = local_app_data.as_deref() {
+        let user_old = local.join("Programs").join("kl!ck");
+        if let Some(valid) = validate_per_user_install_location(&user_old, local) {
+            if valid.join("klick.exe").exists() {
+                push_unique_dir(&mut dirs, valid);
+            }
         }
     }
-    dirs.retain(|d| d.exists());
-    let data = old_data().filter(|d| d.exists()).map(|d| d.to_string_lossy().into_owned());
+
+    dirs.retain(|d| d.exists() && !win::path_has_reparse_point(d));
+    let data = old_data().filter(|d| d.exists() && !win::path_has_reparse_point(d)).map(|d| d.to_string_lossy().into_owned());
     let task = win::run(&win::system32("schtasks.exe"), &["/Query", "/TN", OLD_TASK], Duration::from_secs(10)).is_ok_and(|c| c == 0);
     if dirs.is_empty() && data.is_none() && !task && uninstaller.is_none() {
         return None;
@@ -210,5 +310,50 @@ mod tests {
         assert_eq!(check_path(r"C:\Program Files"), Err("path.not_empty"));
         assert!(check_path(r"C:\Program Files\klick-test-nonexistent").is_ok());
         assert_eq!(check_path(r"C:/Program Files/klick-test-nonexistent/").unwrap(), PathBuf::from(r"C:\Program Files\klick-test-nonexistent"));
+    }
+
+    #[test]
+    fn elevated_and_system_old_decisions() {
+        assert!(!should_use_hkcu_uninstaller(true));
+        assert!(should_use_hkcu_uninstaller(false));
+        assert!(!should_detect_old(true));
+        assert!(should_detect_old(false));
+        assert!(old_with(true, true).is_none());
+    }
+
+    #[test]
+    fn per_user_install_location_validation() {
+        let base = std::env::temp_dir().join(format!("klick-plan-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let local_app_data = base.join("LocalAppData");
+        let programs = local_app_data.join("Programs");
+        let valid_dir = programs.join("kl!ck");
+        let outside_dir = base.join("Outside");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Валидный путь внутри %LOCALAPPDATA%\Programs принимается.
+        let validated = validate_per_user_install_location(&valid_dir, &local_app_data);
+        assert!(validated.is_some());
+
+        // Сама папка Programs, путь с .. и путь вне Programs отвергаются.
+        assert!(validate_per_user_install_location(&programs, &local_app_data).is_none());
+        assert!(validate_per_user_install_location(&outside_dir, &local_app_data).is_none());
+        assert!(validate_per_user_install_location(&programs.join("kl!ck").join("..").join("..").join("Outside"), &local_app_data).is_none());
+        assert!(validate_per_user_install_location(Path::new(r"C:\Windows\System32"), &local_app_data).is_none());
+
+        // Junction внутри %LOCALAPPDATA%\Programs, указывающий наружу, должен быть отклонён.
+        let junc = programs.join("evil-link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(validate_per_user_install_location(&junc, &local_app_data).is_none());
+
+        let _ = std::fs::remove_dir(&junc);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

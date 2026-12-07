@@ -76,6 +76,11 @@ pub fn push(pipe: &str, items: &[Item]) -> (usize, Vec<String>) {
         }
     };
     let Some(file) = file else { return (0, items.iter().map(|i| i.name().to_string()).collect()) };
+    // Канал держит служба от имени системы (или администратор). Чужой пользовательский процесс,
+    // занявший имя раньше службы, не должен получить расшифрованные подписки и профили.
+    if !served_by_system(&file) {
+        return (0, items.iter().map(|i| i.name().to_string()).collect());
+    }
     let Ok(mut writer) = file.try_clone() else { return (0, items.iter().map(|i| i.name().to_string()).collect()) };
     let mut reader = BufReader::new(file);
     let (mut ok, mut failed) = (0, vec![]);
@@ -94,6 +99,30 @@ pub fn push(pipe: &str, items: &[Item]) -> (usize, Vec<String>) {
         }
     }
     (ok, failed)
+}
+
+/// Канал создала служба kl!ck: его владелец — система или администраторы (как в `klick-ui/src/bridge.rs`).
+pub fn served_by_system(pipe: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows::Win32::Security::{IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    unsafe {
+        let mut owner = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let rc = GetSecurityInfo(HANDLE(pipe.as_raw_handle() as _), SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd));
+        if rc.is_err() || owner.is_invalid() {
+            if !sd.0.is_null() {
+                let _ = LocalFree(HLOCAL(sd.0));
+            }
+            return false;
+        }
+        let ok = IsWellKnownSid(owner, WinLocalSystemSid).as_bool() || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool();
+        if !sd.0.is_null() {
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+        ok
+    }
 }
 
 /// Ответ службы на запрос `id`: `true`, если `ok`. События по пути пропускаем.
@@ -145,5 +174,42 @@ mod tests {
         let Item::File { content, .. } = &items[2] else { panic!() };
         assert!(content.starts_with("proxies:\n  - {"));
         assert_eq!(klick_core::sub::inspect_content(content), klick_core::sub::Content::ClashYaml);
+    }
+
+    #[test]
+    fn own_pipe_trust_matches_elevation() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+        use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT};
+
+        let name = format!(r"\\.\pipe\klick-migrate-owner-test-{}", std::process::id());
+        let wname = crate::win::wide(&name);
+        let server = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wname.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let client = std::fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+        let elevated = crate::win::is_elevated();
+        assert_eq!(served_by_system(&client), elevated);
+        if !elevated {
+            let items = vec![Item::Source { name: "test".into(), source: "https://example.com/sub".into() }];
+            let (ok, failed) = push(&name, &items);
+            assert_eq!(ok, 0);
+            assert_eq!(failed, vec!["test".to_string()]);
+        }
+        drop(client);
+        unsafe {
+            let _ = CloseHandle(server);
+        }
     }
 }

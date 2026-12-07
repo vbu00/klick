@@ -34,7 +34,9 @@ features = [
     "Win32_Foundation",
     "Win32_Networking_WinInet",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -52,6 +54,10 @@ features = [
 
 [dev-dependencies]
 klick-core.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.58"
+features = ["Win32_System_Pipes"]
 
 [features]
 # Страница окна вшивается в exe; без этого окно ждёт сервер разработки Vite.
