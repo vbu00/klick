@@ -3477,8 +3477,8 @@ mod tests {
 
     #[test]
     fn ip_plan_captures_redir_host_full_ks_and_auth() {
-        let mut s = Settings::default();
-        s.routing = Routing::AllVpn;
+        let mut s = super::Settings::default();
+        s.routing = super::Routing::AllVpn;
         s.full_kill_switch = true;
         s.tun_options.dns_mode = klick_core::TunDnsMode::RedirHost;
         let auth = ("user".to_string(), "pass".to_string());
