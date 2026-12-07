@@ -391,7 +391,7 @@ pub(crate) fn is_admin_only_dir(dir: &std::path::Path) -> bool {
             None,
             Some(&mut dacl),
             None,
-            Some(&mut sd),
+            &mut sd,
         )
     };
     struct SdGuard(PSECURITY_DESCRIPTOR);

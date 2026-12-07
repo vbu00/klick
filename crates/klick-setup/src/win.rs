@@ -1072,18 +1072,17 @@ pub fn verify_microsoft_signature(path: &Path, file: &std::fs::File) -> Result<(
             return Err("нет листового сертификата".into());
         }
         let cert = (*prov_cert).pCert;
-        let len = CertGetNameStringW(Some(cert as *const _), CERT_NAME_ATTR_TYPE, 0, Some(szOID_ORGANIZATION_NAME.as_ptr() as *const _), PWSTR::null(), 0);
+        let len = CertGetNameStringW(cert as *const _, CERT_NAME_ATTR_TYPE, 0, Some(szOID_ORGANIZATION_NAME.as_ptr() as *const _), None);
         if len <= 1 {
             return Err("в сертификате не указана организация".into());
         }
         let mut buf = vec![0u16; len as usize];
         let copied = CertGetNameStringW(
-            Some(cert as *const _),
+            cert as *const _,
             CERT_NAME_ATTR_TYPE,
             0,
             Some(szOID_ORGANIZATION_NAME.as_ptr() as *const _),
-            PWSTR(buf.as_mut_ptr()),
-            len,
+            Some(&mut buf),
         );
         if copied <= 1 {
             return Err("не удалось прочитать организацию сертификата".into());
