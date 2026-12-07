@@ -81,11 +81,7 @@ pub fn valid_tag_name(tag: &str) -> bool {
     }
     match pre {
         None => true,
-        Some(p) => {
-            !p.is_empty()
-                && !p.contains("..")
-                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
-        }
+        Some(p) => !p.is_empty() && p.split('.').all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())),
     }
 }
 
@@ -546,6 +542,8 @@ mod tests {
         assert!(!valid_tag_name("v0.5.6-../evil"));
         assert!(!valid_tag_name("v0.5.6-..\\evil"));
         assert!(!valid_tag_name("v0.5.6-foo..bar"));
+        assert!(!valid_tag_name("v0.5.6-.rc"));
+        assert!(!valid_tag_name("v0.5.6-rc."));
         assert!(!valid_tag_name("../../evil"));
 
         let bad = json!({

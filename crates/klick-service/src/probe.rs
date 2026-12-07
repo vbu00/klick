@@ -326,7 +326,9 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
 }
 
 fn is_restricted_host(host: &str) -> bool {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim();
+    let h = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+    let h = h.split('%').next().unwrap_or(h).trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() || h == "localhost" || h.ends_with(".localhost") {
         return true;
     }
@@ -1244,7 +1246,9 @@ mod tests {
             "127.0.0.1",
             "127.0.1.1",
             "::1",
+            "[::1]",
             "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
             "169.254.169.254",
             "10.0.0.1",
             "172.16.0.1",
@@ -1253,6 +1257,8 @@ mod tests {
             "198.18.0.1",
             "0.0.0.0",
             "fe80::1",
+            "fe80::1%12",
+            "[fe80::1%eth0]",
             "fc00::1",
             "localhost",
             "sub.localhost",
