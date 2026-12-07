@@ -99,18 +99,40 @@ fn relaunch_from_temp(args: &Args) -> Option<i32> {
     };
     let tmp = tmp_dir.join(format!("klick-setup-{}.exe", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let mut src = std::fs::File::open(&me).ok()?;
-    let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).ok()?;
-    std::io::copy(&mut src, &mut dst).ok()?;
-    drop(dst);
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut src = std::fs::File::open(&me)?;
+        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        std::io::copy(&mut src, &mut dst)?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&tmp);
+        attach_console();
+        eprintln!("не удалось скопировать установщик во временную папку: {e}");
+        return Some(1);
+    }
     let mut cmd = Command::new(&tmp);
     cmd.args(std::env::args_os().skip(1)).arg("--temp-copy");
     if args.silent {
         // Ждать и отдать код выхода: так ждут «Установленные приложения» и winget.
-        Some(cmd.status().ok()?.code().unwrap_or(1))
+        match cmd.status() {
+            Ok(s) => Some(s.code().unwrap_or(1)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                attach_console();
+                eprintln!("не удалось запустить временную копию установщика: {e}");
+                Some(1)
+            }
+        }
     } else {
-        cmd.spawn().ok()?;
-        Some(0)
+        match cmd.spawn() {
+            Ok(_) => Some(0),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                webview2::tell(&format!("Не удалось запустить временную копию установщика: {e}"));
+                Some(1)
+            }
+        }
     }
 }
 

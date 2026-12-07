@@ -862,6 +862,48 @@ fn enable_take_ownership() {
     }
 }
 
+fn open_dir_no_reparse(wdir: &[u16], access: u32, dir: &Path) -> Result<HandleGuard, String> {
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wdir.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0),
+            None,
+        )
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+    };
+    let hg = HandleGuard(handle);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        GetFileInformationByHandle(handle, &mut info).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(format!("{} является точкой повторного анализа", dir.display()));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+        return Err(format!("{} не является папкой", dir.display()));
+    }
+    Ok(hg)
+}
+
+fn is_admin_owner(handle: HANDLE) -> bool {
+    unsafe {
+        let mut cur_owner = PSID::default();
+        let mut cur_sd = PSECURITY_DESCRIPTOR::default();
+        let rc = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut cur_owner), None, None, None, Some(&mut cur_sd));
+        let ok = rc.is_ok()
+            && !cur_owner.is_invalid()
+            && (IsWellKnownSid(cur_owner, WinLocalSystemSid).as_bool() || IsWellKnownSid(cur_owner, WinBuiltinAdministratorsSid).as_bool());
+        if !cur_sd.0.is_null() {
+            let _ = LocalFree(HLOCAL(cur_sd.0));
+        }
+        ok
+    }
+}
+
 /// Создать или проверить папку с правами только для `SYSTEM` и администраторов (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`).
 /// Защищает от предсоздания папки или подмены через junction обычным пользователем.
 pub fn ensure_admin_only_dir(dir: &Path) -> Result<(), String> {
@@ -901,63 +943,52 @@ pub fn ensure_admin_only_dir(dir: &Path) -> Result<(), String> {
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     }
 
-    // Папка уже есть — открываем без перехода по reparse point и проверяем/ставим владельца и DACL.
-    // READ_CONTROL (0x20000) | WRITE_DAC (0x40000) | WRITE_OWNER (0x80000)
-    enable_take_ownership();
-    let access = FILE_READ_ATTRIBUTES.0 | 0x000E_0000;
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wdir.as_ptr()),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0),
-            None,
-        )
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-    };
-    let _hg = HandleGuard(handle);
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut want_owner = PSID::default();
+    let mut owner_defaulted = BOOL(0);
     unsafe {
-        GetFileInformationByHandle(handle, &mut info).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-        return Err(format!("{} является точкой повторного анализа", dir.display()));
-    }
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
-        return Err(format!("{} не является папкой", dir.display()));
-    }
-
-    unsafe {
-        let mut cur_owner = PSID::default();
-        let mut cur_sd = PSECURITY_DESCRIPTOR::default();
-        let rc = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut cur_owner), None, None, None, Some(&mut cur_sd));
-        let owner_ok = rc.is_ok()
-            && !cur_owner.is_invalid()
-            && (IsWellKnownSid(cur_owner, WinLocalSystemSid).as_bool() || IsWellKnownSid(cur_owner, WinBuiltinAdministratorsSid).as_bool());
-        if !cur_sd.0.is_null() {
-            let _ = LocalFree(HLOCAL(cur_sd.0));
-        }
-
-        let mut want_owner = PSID::default();
-        let mut owner_defaulted = BOOL(0);
         GetSecurityDescriptorOwner(sd, &mut want_owner, &mut owner_defaulted)
             .map_err(|e| format!("GetSecurityDescriptorOwner: {e}"))?;
+    }
 
-        let mut present = BOOL(0);
-        let mut dacl_defaulted = BOOL(0);
-        let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut present = BOOL(0);
+    let mut dacl_defaulted = BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    unsafe {
         GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut dacl_defaulted)
             .map_err(|e| format!("GetSecurityDescriptorDacl: {e}"))?;
+    }
 
-        let mut sec_info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-        if !owner_ok {
-            sec_info |= OWNER_SECURITY_INFORMATION;
+    // Папка уже есть — открываем без перехода по reparse point.
+    // READ_CONTROL (0x20000) | WRITE_DAC (0x40000) | WRITE_OWNER (0x80000)
+    enable_take_ownership();
+    let (hg, owner_ok) = match open_dir_no_reparse(&wdir, FILE_READ_ATTRIBUTES.0 | 0x000E_0000, dir) {
+        Ok(hg) => {
+            let ok = is_admin_owner(hg.0);
+            (hg, ok)
         }
+        Err(_) => {
+            // Например, на предсозданной папке стоит DENY WRITE_DAC: сначала забираем владельца
+            // (READ_CONTROL | WRITE_OWNER), затем переоткрываем с WRITE_DAC.
+            let owner_hg = open_dir_no_reparse(&wdir, FILE_READ_ATTRIBUTES.0 | 0x000A_0000, dir)?;
+            if !is_admin_owner(owner_hg.0) {
+                unsafe {
+                    SetSecurityInfo(owner_hg.0, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, want_owner, PSID::default(), None, None)
+                        .ok()
+                        .map_err(|e| format!("SetSecurityInfo(owner) {}: {e}", dir.display()))?;
+                }
+            }
+            drop(owner_hg);
+            (open_dir_no_reparse(&wdir, FILE_READ_ATTRIBUTES.0 | 0x0006_0000, dir)?, true)
+        }
+    };
+
+    let mut sec_info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    if !owner_ok {
+        sec_info |= OWNER_SECURITY_INFORMATION;
+    }
+    unsafe {
         SetSecurityInfo(
-            handle,
+            hg.0,
             SE_FILE_OBJECT,
             sec_info,
             if owner_ok { PSID::default() } else { want_owner },
