@@ -204,7 +204,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Send + 'static>(pipe: S, engine: Eng
                             loop {
                                 match rx.recv().await {
                                     Ok(ev) => {
-                                        let ev = redact_event(ev);
+                                        let ev = if trusted { ev } else { redact_event(ev) };
                                         let Ok(text) = serde_json::to_string(&ServerMsg::Event(ev)) else { continue };
                                         if tx.send(text).await.is_err() {
                                             break;
@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_caller_keeps_secrets_while_broadcast_event_redacts_page_url() {
+    async fn trusted_caller_keeps_secrets_and_page_url_including_events() {
         let (engine, task) = test_engine();
         let (client, server) = tokio::io::duplex(64 * 1024);
         let h = tokio::spawn(handle(server, engine, true));
@@ -391,7 +391,7 @@ mod tests {
             while let Ok(Some(resp)) = lines.next_line().await {
                 let v: Value = serde_json::from_str(&resp).unwrap();
                 if v["t"] == "event" {
-                    assert!(!resp.contains("secret.example"), "broadcast event must redact page_url: {resp}");
+                    assert!(resp.contains("secret.example"), "trusted UI event must preserve page_url: {resp}");
                     got_event = true;
                     if got_res.is_some() {
                         break;
@@ -407,7 +407,7 @@ mod tests {
             }
             let v = got_res.unwrap();
             assert_eq!(v["ok"], true);
-            if id == 1 || id == 4 {
+            if id == 1 || id == 4 || id == 5 {
                 assert!(v.to_string().contains("secret.example"));
             }
             if id == 5 {

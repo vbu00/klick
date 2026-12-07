@@ -279,8 +279,7 @@ fn yaml_proxies(body: &str) -> Vec<RawProxy> {
             keys = indent + (t.len() - item.len());
             let mut p = RawProxy::default();
             if item.starts_with('{') {
-                let inner = item.trim().trim_start_matches('{').trim_end().trim_end_matches('}');
-                for part in split_top(inner) {
+                for part in split_top(flow_inner(item)) {
                     if let Some((k, v)) = part.split_once(':') {
                         set_kv(&mut p, &unquote_yaml(k), unquote_yaml(v));
                     }
@@ -296,6 +295,36 @@ fn yaml_proxies(body: &str) -> Vec<RawProxy> {
         }
     }
     out
+}
+
+fn flow_inner(item: &str) -> &str {
+    let s = item.trim();
+    let Some(rest) = s.strip_prefix('{') else { return s };
+    let (mut depth, mut quote, mut escaped) = (1i32, None::<char>, false);
+    for (i, c) in rest.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && q == '"' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    rest
 }
 
 fn split_top(s: &str) -> Vec<&str> {
@@ -673,7 +702,7 @@ mod tests {
             Endpoint { address: "203.0.113.21".parse().unwrap(), port_start: 8388, port_end: 8388, protocol: TCP },
         ]);
 
-        let yaml_body = "proxies:\n  - name: hy\n    type: hysteria2\n    server: 203.0.113.30\n    port: 443\n    ports: \"50-60,30000-30100\"\n  - {name: ss, type: ss, server: 203.0.113.31, port: 9000, udp: true}\n";
+        let yaml_body = "proxies:\n  - name: hy\n    type: hysteria2\n    server: 203.0.113.30\n    port: 443\n    ports: \"50-60,30000-30100\"\n  - {name: \"ss#1\", type: ss, server: 203.0.113.31, port: 9000, udp: true} # trailing comment\n";
         assert_eq!(endpoints(yaml_body), vec![
             Endpoint { address: "203.0.113.30".parse().unwrap(), port_start: 50, port_end: 52, protocol: UDP },
             Endpoint { address: "203.0.113.30".parse().unwrap(), port_start: 54, port_end: 60, protocol: UDP },

@@ -23,7 +23,7 @@ use crate::subs;
 use crate::sys;
 #[cfg(windows)]
 use crate::userproxy;
-use klick_core::compile::{self, Capture, CompileInput, CoreLayout, SetFiles, PROBE_URL, PROVIDER, VPN_GROUP};
+use klick_core::compile::{self, Capture, CompileInput, CompileOptions, CoreLayout, SetFiles, PROBE_URL, PROVIDER, VPN_GROUP};
 use klick_core::guard::{Action, Guard, Health, Notice};
 use klick_core::sub::{self as subparse, Content, SourceKind};
 use klick_core::{
@@ -1419,7 +1419,7 @@ impl Engine {
     }
 
     fn emit_state(&self) {
-        self.emit(crate::pipe::redact_event(Event::State { state: self.view() }));
+        self.emit(Event::State { state: self.view() });
     }
 
     fn notice(&self, code: &str, params: Value) {
@@ -1737,15 +1737,18 @@ impl Engine {
     fn config_text(&self, layout: &CoreLayout, capture: Capture, conn_id: &str) -> Result<Vec<u8>, ErrorInfo> {
         let provider = Paths::provider_rel(conn_id);
         let sets = self.set_files();
-        let cfg = compile::compile(&CompileInput {
-            settings: &self.settings,
-            catalog: &self.catalog,
-            layout,
-            capture,
-            provider_path: &provider,
-            sets: &sets,
-            server_dns: &self.server_dns,
-        });
+        let cfg = compile::compile_with_options(
+            &CompileInput {
+                settings: &self.settings,
+                catalog: &self.catalog,
+                layout,
+                capture,
+                provider_path: &provider,
+                sets: &sets,
+                server_dns: &self.server_dns,
+            },
+            &CompileOptions { check_direct_auth: Some(self.check_direct_auth.clone()) },
+        );
         #[cfg(windows)]
         let cfg = if self.settings.full_kill_switch {
             full_core_config(cfg, self.settings.tun_options.vpn_dns)
@@ -3493,7 +3496,40 @@ mod tests {
     }
 
     #[test]
-    fn emit_state_redacts_page_url_from_broadcast() {
+    fn config_text_includes_check_direct_auth_users() {
+        let dir = std::env::temp_dir().join(format!("klick-engine-cfg-{}", uuid::Uuid::new_v4().simple()));
+        let mut engine = test_engine(&dir);
+        engine.check_direct_auth = ("svc-user".into(), "svc-pass".into());
+        let layout = super::CoreLayout {
+            os: klick_core::Os::Windows,
+            controller: r"\\.\pipe\klick-core".into(),
+            secret: "ctrl-secret".into(),
+            mixed_port: 7890,
+            check_vpn_port: 17891,
+            check_direct_port: 17892,
+            tun_device: "klick".into(),
+            log_level: "warning".into(),
+            core_exe: String::new(),
+        };
+        let bytes = engine.config_text(&layout, super::Capture::Tun, "c1").unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let direct = cfg["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["name"] == "klick-check-direct")
+            .expect("klick-check-direct listener missing");
+        assert_eq!(direct["users"], serde_json::json!([{ "username": "svc-user", "password": "svc-pass" }]));
+
+        engine.settings.full_kill_switch = true;
+        let full_bytes = engine.config_text(&layout, super::Capture::Tun, "c1").unwrap();
+        let full_cfg: serde_json::Value = serde_json::from_slice(&full_bytes).unwrap();
+        assert!(!full_cfg["listeners"].as_array().unwrap().iter().any(|l| l["name"] == "klick-check-direct"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_state_preserves_page_url_for_trusted_subscribers() {
         let dir = std::env::temp_dir().join(format!("klick-engine-state-{}", uuid::Uuid::new_v4().simple()));
         let mut engine = test_engine(&dir);
         engine.settings.connections.push(Connection {
@@ -3511,8 +3547,7 @@ mod tests {
         engine.emit_state();
         let ev = rx.try_recv().unwrap();
         let super::Event::State { state } = ev else { panic!("expected State event") };
-        assert_eq!(state.connection.unwrap().info.unwrap().page_url, None);
-        assert_eq!(engine.view().connection.unwrap().info.unwrap().page_url.as_deref(), Some("https://panel.example/secret"));
+        assert_eq!(state.connection.unwrap().info.unwrap().page_url.as_deref(), Some("https://panel.example/secret"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

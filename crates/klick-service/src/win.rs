@@ -332,14 +332,20 @@ fn process_image_path(proc_handle: HANDLE) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
 }
 
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
 /// Проверяет, что исполняемый файл клиента — `klick.exe` или `klick-setup.exe` непосредственно в `install_dir`.
 pub(crate) fn verify_trusted_client_path(client_exe: &std::path::Path, install_dir: &std::path::Path) -> bool {
     let Ok(dir_meta) = std::fs::symlink_metadata(install_dir) else { return false };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if is_reparse_or_symlink(&dir_meta) || !dir_meta.is_dir() {
         return false;
     }
     let Ok(exe_meta) = std::fs::symlink_metadata(client_exe) else { return false };
-    if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
+    if is_reparse_or_symlink(&exe_meta) || !exe_meta.is_file() {
         return false;
     }
     let (Ok(dir_canon), Ok(exe_canon)) = (std::fs::canonicalize(install_dir), std::fs::canonicalize(client_exe)) else {
@@ -369,7 +375,7 @@ pub(crate) fn is_admin_only_dir(dir: &std::path::Path) -> bool {
     const INHERIT_ONLY_ACE: u8 = 0x08;
 
     let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
         return false;
     }
     let target = wide(&dir.to_string_lossy());
