@@ -1033,11 +1033,11 @@ mod tests {
         let mut with_data = info(true);
         with_data.old.as_mut().unwrap().data = Some(r"C:\Users\x\AppData\Local\com.vbu00.klick".into());
         // Есть что переносить — шаг «Перенос подписок» после службы: ей и передаём.
-        assert_eq!(tasks(&req(Kind::Install, false), &with_data), vec![Task::Files, Task::Core, Task::Old, Task::Service, Task::Migrate, Task::Shortcuts]);
+        assert_eq!(tasks_for(&req(Kind::Install, false), &with_data, false), vec![Task::Files, Task::Core, Task::Old, Task::Service, Task::Migrate, Task::Shortcuts]);
         let no = Request { keep_old: false, ..req(Kind::Install, false) };
-        assert!(!tasks(&no, &with_data).contains(&Task::Migrate));
+        assert!(!tasks_for(&no, &with_data, false).contains(&Task::Migrate));
         // Переустановка «с чистого листа» — данные стираются до запуска службы.
-        let t = tasks(&req(Kind::Reinstall, true), &info(false));
+        let t = tasks_for(&req(Kind::Reinstall, true), &info(false), false);
         assert!(t.iter().position(|x| *x == Task::Data) < t.iter().position(|x| *x == Task::Service));
         // Старые запросы окна (без keep_old) — переносить по умолчанию.
         let r: Request = serde_json::from_str(r#"{"kind":"install","path":"C:\\x"}"#).unwrap();
@@ -1046,11 +1046,11 @@ mod tests {
 
     #[test]
     fn task_lists_follow_the_action() {
-        assert_eq!(tasks(&req(Kind::Install, false), &info(false)), vec![Task::Files, Task::Core, Task::Service, Task::Shortcuts]);
-        assert_eq!(tasks(&req(Kind::Install, false), &info(true)), vec![Task::Files, Task::Core, Task::Old, Task::Service, Task::Shortcuts]);
-        assert_eq!(tasks(&req(Kind::Update, false), &info(false))[0], Task::Stop);
-        assert_eq!(tasks(&req(Kind::Uninstall, false), &info(false)).len(), 4);
-        assert_eq!(tasks(&req(Kind::Uninstall, true), &info(false)).last(), Some(&Task::Data));
+        assert_eq!(tasks_for(&req(Kind::Install, false), &info(false), false), vec![Task::Files, Task::Core, Task::Service, Task::Shortcuts]);
+        assert_eq!(tasks_for(&req(Kind::Install, false), &info(true), false), vec![Task::Files, Task::Core, Task::Old, Task::Service, Task::Shortcuts]);
+        assert_eq!(tasks_for(&req(Kind::Update, false), &info(false), false)[0], Task::Stop);
+        assert_eq!(tasks_for(&req(Kind::Uninstall, false), &info(false), false).len(), 4);
+        assert_eq!(tasks_for(&req(Kind::Uninstall, true), &info(false), false).last(), Some(&Task::Data));
     }
 
     #[test]
