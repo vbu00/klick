@@ -10,10 +10,11 @@ use klick_core::sub::{self, ServerAddr};
 use klick_core::Os;
 use klick_proto::{ErrorInfo, ProbeNetwork, ServerProbe};
 use reqwest::header::ACCEPT;
+use reqwest::Url;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -35,6 +36,8 @@ const DOWNLOAD_BYTES: u64 = 131_072;
 const DOWNLOAD_IDLE: Duration = Duration::from_secs(6);
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(20);
 const DOH_JSON: &str = "https://cloudflare-dns.com/dns-query";
+const MAX_DOH_BYTES: usize = 256 * 1024;
+const MAX_REPORT_ERR_BYTES: usize = 16 * 1024;
 
 pub(super) struct ShareTarget {
     pub url: String,
@@ -229,7 +232,10 @@ async fn run_checks(
     // выходит «не отвечает». Такие, если осталось время, проверяем ещё раз; прошёл — «работает, нестабильно».
     let again: Vec<(String, String)> = list
         .iter()
-        .filter(|(name, _)| servers.get(name).is_some_and(|p| !matches!(p.verdict, ProbeVerdict::Ok | ProbeVerdict::Freeze)))
+        .filter(|(name, _)| {
+            !by_name.get(name).is_some_and(|addr| is_restricted_host(&addr.host))
+                && servers.get(name).is_some_and(|p| !matches!(p.verdict, ProbeVerdict::Ok | ProbeVerdict::Freeze))
+        })
         .cloned()
         .collect();
     if !again.is_empty() && Instant::now() < deadline {
@@ -288,6 +294,62 @@ async fn check_pass(
     servers
 }
 
+fn is_restricted_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || (o[0] == 198 && matches!(o[1], 18 | 19))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+}
+
+fn is_restricted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_restricted_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_restricted_v4(v4);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+fn is_restricted_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    h.parse::<IpAddr>().is_ok_and(is_restricted_ip)
+}
+
+/// Единообразный ответ без обращения к цели: не даёт использовать проверку как оракул портов.
+fn uniform_blocked_probe(address: Option<&ServerAddr>) -> ServerProbe {
+    ServerProbe {
+        verdict: ProbeVerdict::NoAnswer,
+        flaky: false,
+        tcp_ok: None,
+        tcp_tries: None,
+        tcp_ms: None,
+        delay_ms: None,
+        dl_bytes: None,
+        dl_stalled: None,
+        dns: None,
+        host: address.map(|a| a.host.clone()).unwrap_or_default(),
+        port: address.map(|a| a.port).unwrap_or_default(),
+    }
+}
+
 async fn probe_server(
     api: &CoreApi,
     slot: usize,
@@ -298,9 +360,16 @@ async fn probe_server(
     tun: bool,
     direct_port: Option<u16>,
 ) -> ServerProbe {
-    probe_server_at_urls(api, slot, slot_port, name, kind, address, tun, direct_port, PROBE_URL, DOWNLOAD_URL).await
+    let Some(addr) = address else {
+        return uniform_blocked_probe(None);
+    };
+    if is_restricted_host(&addr.host) {
+        return uniform_blocked_probe(address);
+    }
+    probe_server_at_urls_inner(api, slot, slot_port, name, kind, address, tun, direct_port, PROBE_URL, DOWNLOAD_URL, true).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn probe_server_at_urls(
     api: &CoreApi,
     slot: usize,
@@ -313,18 +382,52 @@ async fn probe_server_at_urls(
     delay_url: &str,
     download_url: &str,
 ) -> ServerProbe {
-    let group = format!("klick-probe-{slot}");
-    let selected = api.select(&group, name).await.is_ok();
+    probe_server_at_urls_inner(api, slot, slot_port, name, kind, address, tun, direct_port, delay_url, download_url, false).await
+}
+
+async fn probe_server_at_urls_inner(
+    api: &CoreApi,
+    slot: usize,
+    slot_port: u16,
+    name: &str,
+    kind: &str,
+    address: Option<&ServerAddr>,
+    tun: bool,
+    direct_port: Option<u16>,
+    delay_url: &str,
+    download_url: &str,
+    restrict_targets: bool,
+) -> ServerProbe {
     let (dns_verdict, connect_ips) = match address {
         Some(addr) if !tun && addr.host.parse::<IpAddr>().is_err() => {
             let (doh, system) = tokio::join!(doh_answers(&addr.host, direct_port), system_answers(&addr.host));
+            if restrict_targets
+                && (doh.as_deref().into_iter().flatten().any(|ip| is_restricted_ip(*ip))
+                    || system.as_deref().into_iter().flatten().any(|ip| is_restricted_ip(*ip)))
+            {
+                return uniform_blocked_probe(address);
+            }
             let verdict = compare_dns(doh.as_deref(), system.as_deref());
             let ips = doh.filter(|ips| !ips.is_empty()).or(system);
+            if restrict_targets && ips.as_ref().is_none_or(Vec::is_empty) {
+                return uniform_blocked_probe(address);
+            }
             (verdict.map(str::to_string), ips)
+        }
+        Some(addr) if tun && addr.host.parse::<IpAddr>().is_err() => {
+            if restrict_targets {
+                let doh = doh_answers(&addr.host, direct_port).await;
+                if doh.as_deref().into_iter().flatten().any(|ip| is_restricted_ip(*ip)) {
+                    return uniform_blocked_probe(address);
+                }
+            }
+            (None, None)
         }
         Some(addr) if !tun => (None, addr.host.parse::<IpAddr>().ok().map(|ip| vec![ip])),
         _ => (None, None),
     };
+    let group = format!("klick-probe-{slot}");
+    let selected = api.select(&group, name).await.is_ok();
     let tcp = if !tun && is_tcp_kind(kind) {
         address.and_then(|addr| {
             let ips = connect_ips.clone().or_else(|| addr.host.parse::<IpAddr>().ok().map(|ip| vec![ip]));
@@ -375,9 +478,40 @@ fn is_tcp_kind(kind: &str) -> bool {
     matches!(kind, "vless" | "vmess" | "trojan" | "ss" | "anytls" | "http" | "socks" | "socks5")
 }
 
+fn is_http_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
+async fn read_response_capped(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    if response.content_length().is_some_and(|len| len > limit as u64) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
 async fn download(port: Option<u16>, url: &str, expected: u64, idle: Duration, total: Duration) -> Download {
     let failed = |bytes| Download { verdict: Dl::Failed, bytes };
-    let mut builder = reqwest::Client::builder().connect_timeout(TCP_TRY_LIMIT).timeout(total + Duration::from_secs(1));
+    if !is_http_url(url) {
+        return failed(0);
+    }
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 || !matches!(attempt.url().scheme(), "http" | "https") {
+            attempt.error("blocked redirect")
+        } else {
+            attempt.follow()
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .redirect(policy)
+        .connect_timeout(TCP_TRY_LIMIT)
+        .timeout(total + Duration::from_secs(1));
     builder = match port {
         Some(port) => match reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
             Ok(proxy) => builder.proxy(proxy),
@@ -458,7 +592,8 @@ async fn doh_answers(host: &str, port: Option<u16>) -> Option<Vec<IpAddr>> {
         if !response.status().is_success() {
             return None;
         }
-        let value = response.json::<Value>().await.ok()?;
+        let body = read_response_capped(response, MAX_DOH_BYTES).await?;
+        let value = serde_json::from_slice::<Value>(&body).ok()?;
         if value["Status"].as_u64()? == 3 {
             return Some(Vec::new());
         }
@@ -571,6 +706,9 @@ enum PostResult {
 }
 
 async fn post_report(url: &str, via_port: Option<u16>, report: &PanelReport) -> PostResult {
+    if !is_http_url(url) {
+        return PostResult::Failed;
+    }
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(5))
@@ -592,9 +730,16 @@ async fn post_report(url: &str, via_port: Option<u16>, report: &PanelReport) -> 
     let Ok(response) = result else { return PostResult::Failed };
     match response.status().as_u16() {
         200 => PostResult::Accepted,
-        403 => match response.text().await {
-            Ok(body) if body.trim() == "probe_off" || body.contains("\"probe_off\"") => PostResult::PanelOff,
-            _ => PostResult::Failed,
+        403 => match read_response_capped(response, MAX_REPORT_ERR_BYTES).await {
+            Some(bytes) => {
+                let body = String::from_utf8_lossy(&bytes);
+                if body.trim() == "probe_off" || body.contains("\"probe_off\"") {
+                    PostResult::PanelOff
+                } else {
+                    PostResult::Failed
+                }
+            }
+            None => PostResult::Failed,
         },
         429 => PostResult::Later,
         _ => PostResult::Failed,
@@ -1091,5 +1236,90 @@ mod tests {
         assert!(json["servers"].as_array().unwrap().is_empty());
         assert!(json["network"].get("ip").is_none());
         assert!(json["network"].get("city").is_none());
+    }
+
+    #[test]
+    fn restricted_hosts_and_ips_are_detected() {
+        for h in [
+            "127.0.0.1",
+            "127.0.1.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "198.18.0.1",
+            "0.0.0.0",
+            "fe80::1",
+            "fc00::1",
+            "localhost",
+            "sub.localhost",
+            "LOCALHOST.",
+        ] {
+            assert!(is_restricted_host(h), "{h} must be restricted");
+        }
+        for h in ["1.1.1.1", "8.8.8.8", "203.0.113.9", "2606:4700:4700::1111", "vpn.example"] {
+            assert!(!is_restricted_host(h), "{h} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_server_gives_uniform_response_for_loopback_open_and_closed_ports() {
+        let open_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_port = open_listener.local_addr().unwrap().port();
+        let open_accept = tokio::spawn(async move { open_listener.accept().await });
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let api = CoreApi::new("tcp://127.0.0.1:1", "secret");
+        let open_addr = ServerAddr { name: "open".into(), kind: "vless".into(), host: "127.0.0.1".into(), port: open_port };
+        let closed_addr = ServerAddr { name: "closed".into(), kind: "vless".into(), host: "127.0.0.1".into(), port: closed_port };
+
+        let open_res = probe_server(&api, 0, 0, "open", "vless", Some(&open_addr), false, None).await;
+        let closed_res = probe_server(&api, 0, 0, "closed", "vless", Some(&closed_addr), false, None).await;
+
+        assert_eq!(open_res.verdict, ProbeVerdict::NoAnswer);
+        assert_eq!(closed_res.verdict, ProbeVerdict::NoAnswer);
+        assert_eq!(open_res.tcp_ok, None);
+        assert_eq!(closed_res.tcp_ok, None);
+        assert_eq!(open_res.tcp_ms, None);
+        assert_eq!(closed_res.tcp_ms, None);
+        assert_eq!(open_res.delay_ms, None);
+        assert_eq!(closed_res.delay_ms, None);
+        assert!(tokio::time::timeout(Duration::from_millis(100), open_accept).await.is_err(), "restricted loopback port must not be dialed");
+    }
+
+    #[tokio::test]
+    async fn post_report_rejects_non_http_and_oversized_403_body() {
+        assert!(matches!(post_report("file:///etc/passwd", None, &test_panel_report()).await, PostResult::Failed));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let resp = format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", MAX_REPORT_ERR_BYTES + 1);
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+        assert!(matches!(post_report(&format!("http://{addr}/probe"), None, &test_panel_report()).await, PostResult::Failed));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_rejects_non_http_scheme() {
+        let dl = download(None, "file:///etc/passwd", 1024, Duration::from_millis(50), Duration::from_millis(200)).await;
+        assert_eq!(dl.verdict, Dl::Failed);
+        assert_eq!(dl.bytes, 0);
     }
 }
