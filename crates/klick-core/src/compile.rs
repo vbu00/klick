@@ -95,8 +95,21 @@ pub struct CompileInput<'a> {
     pub server_dns: &'a [String],
 }
 
+/// Дополнительные параметры сборки конфигурации.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Учётные данные `(username, password)` для служебного входа `klick-check-direct`.
+    /// Если заданы и не пусты, на listener добавляется `users` для HTTP-аутентификации.
+    pub check_direct_auth: Option<(String, String)>,
+}
+
 /// Полный конфиг для работающего VPN.
 pub fn compile(input: &CompileInput) -> Value {
+    compile_with_options(input, &CompileOptions::default())
+}
+
+/// Полный конфиг для работающего VPN с дополнительными параметрами сборки.
+pub fn compile_with_options(input: &CompileInput, compile_opts: &CompileOptions) -> Value {
     let s = input.settings;
     let layout = input.layout;
     let windows_tun = layout.os == Os::Windows && input.capture == Capture::Tun;
@@ -106,13 +119,36 @@ pub fn compile(input: &CompileInput) -> Value {
     cfg.insert("mixed-port".into(), json!(layout.mixed_port));
     cfg.insert("allow-lan".into(), json!(false));
     cfg.insert("bind-address".into(), json!("127.0.0.1"));
-    cfg.insert(
-        "listeners".into(),
-        json!([
-            { "name": "klick-check-vpn", "type": "http", "port": layout.check_vpn_port, "listen": "127.0.0.1", "proxy": VPN_GROUP },
-            { "name": "klick-check-direct", "type": "http", "port": layout.check_direct_port, "listen": "127.0.0.1", "proxy": "DIRECT" },
-        ]),
-    );
+    let mut listeners = vec![
+        json!({ "name": "klick-check-vpn", "type": "http", "port": layout.check_vpn_port, "listen": "127.0.0.1", "proxy": VPN_GROUP }),
+    ];
+    if !s.full_kill_switch {
+        match &compile_opts.check_direct_auth {
+            Some((username, password)) if !username.is_empty() && !password.is_empty() => {
+                listeners.push(json!({
+                    "name": "klick-check-direct",
+                    "type": "http",
+                    "port": layout.check_direct_port,
+                    "listen": "127.0.0.1",
+                    "proxy": "DIRECT",
+                    "users": [{ "username": username, "password": password }],
+                }));
+            }
+            Some(_) => {
+                // Пустые учётные данные: не создаём открытый DIRECT-вход.
+            }
+            None => {
+                listeners.push(json!({
+                    "name": "klick-check-direct",
+                    "type": "http",
+                    "port": layout.check_direct_port,
+                    "listen": "127.0.0.1",
+                    "proxy": "DIRECT",
+                }));
+            }
+        }
+    }
+    cfg.insert("listeners".into(), Value::Array(listeners));
     let user = user_sets(s, input.catalog, layout.os);
     cfg.insert("rule-providers".into(), rule_providers(s, input.sets, user.as_deref()));
     let mut all = Vec::new();
@@ -123,15 +159,18 @@ pub fn compile(input: &CompileInput) -> Value {
     if !exe.is_empty() {
         all.push(format!("PROCESS-PATH-REGEX,{},DIRECT", exact_path_regex(exe)));
     }
-    let mut composed = match &user {
-        Some(sets) => compose(s, layout.os, set_rules(sets)),
-        None => rules(s, input.catalog, layout.os),
+    // Локальная сеть, loopback, link-local, multicast и .local/.lan/.localhost —
+    // всегда напрямую, до любых правил процессов и браузеров.
+    all.extend(lan_rules());
+    let mut rest = match &user {
+        Some(sets) => compose_after_lan(s, layout.os, set_rules(sets)),
+        None => compose_after_lan(s, layout.os, inline_user_rules(s, input.catalog, layout.os)),
     };
     if windows_tun && (s.browser_vpn || options.browser_tcp) {
         // Keep explicit blocks. WebRTC can use arbitrary UDP/TCP ports, so
         // route supported browsers before direct exceptions and the fallback.
         if s.browser_vpn {
-            composed.retain(|rule| {
+            rest.retain(|rule| {
                 let blocks = rule.strip_suffix(",no-resolve").unwrap_or(rule).ends_with(",REJECT");
                 if blocks {
                     all.push(rule.clone());
@@ -150,7 +189,7 @@ pub fn compile(input: &CompileInput) -> Value {
             }
         }
     }
-    all.extend(composed);
+    all.extend(rest);
     cfg.insert("rules".into(), Value::from(all));
     cfg.insert("dns".into(), dns(s, input.catalog, layout.os, input.server_dns, user.as_deref(), options));
     cfg.insert("sniffer".into(), sniffer());
@@ -594,6 +633,12 @@ fn blocked_rules() -> [String; 3] {
 /// Правила целиком: локальная сеть, Kill Switch, пользовательские (строками или файлами), наборы, остальное.
 fn compose(s: &Settings, os: Os, user: Vec<String>) -> Vec<String> {
     let mut out = lan_rules();
+    out.extend(compose_after_lan(s, os, user));
+    out
+}
+
+fn compose_after_lan(s: &Settings, os: Os, user: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
 
     if s.kill_switch.enabled {
         for p in s.kill_switch.programs.iter().filter(|p| p.enabled) {
@@ -1286,5 +1331,102 @@ mod tests {
         assert!(cidr_inside("2001:b28:f23d:1::/64", "2001:b28:f23d::/48"));
         assert!(!cidr_inside("10.0.0.0/8", "::/0"), "IPv4 и IPv6 не вкладываются");
         assert!(cidr_inside("1.2.3.4", "0.0.0.0/0"));
+    }
+
+    #[test]
+    fn browser_vpn_emits_lan_direct_before_process_rules() {
+        let mut s = Settings {
+            browser_vpn: true,
+            tun_options: TunOptions { browser_tcp: true, ..TunOptions::default() },
+            ..Settings::default()
+        };
+        s.kill_switch.programs.push(r"C:\Games\Roblox".into());
+        s.lists.selected.push(Rule { target: Target::Domain("blocked.test".into()), route: Route::Block, enabled: true });
+        let (c, l, st) = (catalog(), layout(), sets());
+        let cfg = compile(&CompileInput {
+            settings: &s,
+            catalog: &c,
+            layout: &l,
+            capture: Capture::Tun,
+            provider_path: "providers/a.txt",
+            sets: &st,
+            server_dns: &[],
+        });
+        let rules: Vec<String> = cfg["rules"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        let first_browser = rules
+            .iter()
+            .position(|r| r.contains("PROCESS-NAME,"))
+            .expect("должно быть правило PROCESS-NAME для браузеров");
+        let first_ks = position(&rules, "Roblox");
+        for lan_rule in lan_rules() {
+            let idx = rules.iter().position(|r| r == &lan_rule).unwrap_or_else(|| panic!("нет LAN-правила {lan_rule}"));
+            assert!(idx < first_browser, "LAN-правило {lan_rule} ({idx}) должно идти до PROCESS-NAME ({first_browser})");
+            assert!(idx < first_ks, "LAN-правило {lan_rule} ({idx}) должно идти до Kill Switch ({first_ks})");
+        }
+        let block_rule = position(&rules, "klick-user-domains-block");
+        assert!(block_rule < first_browser, "явная блокировка должна сохраняться до маршрута браузера");
+    }
+
+    #[test]
+    fn check_direct_listener_has_users_when_auth_configured() {
+        let s = Settings::default();
+        let (c, l, st) = (catalog(), layout(), sets());
+        let input = CompileInput {
+            settings: &s,
+            catalog: &c,
+            layout: &l,
+            capture: Capture::Tun,
+            provider_path: "providers/a.txt",
+            sets: &st,
+            server_dns: &[],
+        };
+
+        let cfg = compile_with_options(
+            &input,
+            &CompileOptions { check_direct_auth: Some(("klick-user".into(), "klick-pass".into())) },
+        );
+        let listeners = cfg["listeners"].as_array().unwrap();
+        let direct = listeners.iter().find(|x| x["name"] == "klick-check-direct").expect("должен быть klick-check-direct");
+        assert_eq!(direct["type"], "http");
+        assert_eq!(direct["listen"], "127.0.0.1");
+        assert_eq!(direct["port"], l.check_direct_port);
+        assert_eq!(direct["proxy"], "DIRECT");
+        assert_eq!(direct["users"], json!([{ "username": "klick-user", "password": "klick-pass" }]));
+
+        let vpn = listeners.iter().find(|x| x["name"] == "klick-check-vpn").expect("должен быть klick-check-vpn");
+        assert!(vpn.get("users").is_none());
+
+        // Пустые учётные данные не должны оставлять открытый вход.
+        let bad = compile_with_options(&input, &CompileOptions { check_direct_auth: Some((String::new(), "p".into())) });
+        assert!(!bad["listeners"].as_array().unwrap().iter().any(|x| x["name"] == "klick-check-direct"));
+
+        // По умолчанию без check_direct_auth сохраняется обратная совместимость.
+        let legacy = compile(&input);
+        let legacy_direct = legacy["listeners"].as_array().unwrap().iter().find(|x| x["name"] == "klick-check-direct").unwrap();
+        assert!(legacy_direct.get("users").is_none());
+    }
+
+    #[test]
+    fn check_direct_listener_absent_under_full_kill_switch() {
+        let s = Settings { full_kill_switch: true, ..Settings::default() };
+        let (c, l, st) = (catalog(), layout(), sets());
+        let input = CompileInput {
+            settings: &s,
+            catalog: &c,
+            layout: &l,
+            capture: Capture::Tun,
+            provider_path: "providers/a.txt",
+            sets: &st,
+            server_dns: &[],
+        };
+        for opts in [
+            CompileOptions::default(),
+            CompileOptions { check_direct_auth: Some(("klick-user".into(), "klick-pass".into())) },
+        ] {
+            let cfg = compile_with_options(&input, &opts);
+            let listeners = cfg["listeners"].as_array().unwrap();
+            assert!(!listeners.iter().any(|x| x["name"] == "klick-check-direct" || x["proxy"] == "DIRECT"));
+            assert!(listeners.iter().any(|x| x["name"] == "klick-check-vpn" && x["proxy"] == VPN_GROUP));
+        }
     }
 }
