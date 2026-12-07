@@ -5,7 +5,7 @@
 //! переводит интерфейс.
 
 use klick_core::probe::ProbeVerdict;
-use klick_core::{Appearance, ExitAction, Mode, Route, Routing, Rule, ServerDownPolicy, SubInfo};
+use klick_core::{Appearance, ExitAction, Mode, Route, Routing, Rule, ServerDownPolicy, SubInfo, TunOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -90,6 +90,8 @@ pub enum Command {
     Resume,
     /// Версии, порт, папка данных, система — для «О приложении» и «Продвинутых».
     About,
+    /// Local timeline of VPN state changes.
+    ConnectionJournal,
     /// Журнал службы: последние записи, без адресов сайтов.
     Log,
     LogClear,
@@ -146,6 +148,14 @@ pub struct AboutView {
 }
 
 /// Запись журнала службы.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConnectionJournalEntry {
+    pub at: i64,
+    pub kind: String,
+    pub full_kill_switch_active: bool,
+    pub elapsed_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogLine {
     /// Миллисекунды Unix.
@@ -259,6 +269,8 @@ pub struct FailureView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
     pub browser_vpn: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_options: Option<TunOptions>,
     /// «Заблокированное в РФ — через VPN» в положении «Только выбранное».
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_preset: Option<bool>,

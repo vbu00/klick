@@ -31,7 +31,7 @@ use klick_core::{
     ServerDownPolicy, Settings, Target,
 };
 use klick_proto::{
-    AboutView, Command, ConnectionView, ErrorInfo, Event, FailureView, KsProgramView, Preferences, ProbeLast, ProbeReport, ServerProbe, ServerView,
+    AboutView, Command, ConnectionJournalEntry, ConnectionView, ErrorInfo, Event, FailureView, KsProgramView, Preferences, ProbeLast, ProbeReport, ServerProbe, ServerView,
     SpeedView, StateView, SystemProxy, VpnState,
 };
 use serde_json::{json, Value};
@@ -251,6 +251,8 @@ pub struct Engine {
     resume_on_logon: bool,
     /// Какие exe сейчас закрыты Kill Switch: по нему видно, что программа обновилась или пропала.
     ks_applied: Vec<PathBuf>,
+    connection_journal: VecDeque<ConnectionJournalEntry>,
+    disruption_since: Option<Instant>,
     #[cfg(windows)]
     full_runtime: Option<Mutex<full::Runtime>>,
     full_kill_switch_active: bool,
@@ -428,6 +430,12 @@ pub fn spawn(paths: Paths, profile: Profile) -> anyhow::Result<(EngineHandle, to
             }
         }
     });
+    let mut connection_journal: VecDeque<ConnectionJournalEntry> =
+        std::fs::read(paths.data.join("connection-journal.json")).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    while connection_journal.len() > 80 {
+        connection_journal.pop_front();
+    }
     let engine = Engine {
         paths,
         profile,
@@ -482,6 +490,8 @@ pub fn spawn(paths: Paths, profile: Profile) -> anyhow::Result<(EngineHandle, to
         update_notice,
         resume_on_logon,
         ks_applied: Vec::new(),
+        connection_journal,
+        disruption_since: None,
         #[cfg(windows)]
         full_runtime: None,
         full_kill_switch_active: false,
@@ -598,7 +608,7 @@ fn full_wfp_error(error: anyhow::Error) -> ErrorInfo {
 }
 
 #[cfg(windows)]
-fn full_core_config(mut cfg: Value) -> Value {
+fn full_core_config(mut cfg: Value, resolver: klick_core::TunResolver) -> Value {
     // All ordinary traffic, including DNS, must use the VPN group. The WFP
     // policy independently limits the core to the pinned transport endpoints.
     if let Some(listeners) = cfg["listeners"].as_array_mut() {
@@ -616,7 +626,12 @@ fn full_core_config(mut cfg: Value) -> Value {
         for key in ["nameserver-policy", "direct-nameserver", "proxy-server-nameserver"] {
             dns.remove(key);
         }
-        dns.insert("nameserver".into(), json!([format!("https://1.1.1.1/dns-query#{VPN_GROUP}")]));
+        let nameservers = if resolver == klick_core::TunResolver::Auto {
+            vec![format!("https://1.1.1.1/dns-query#{VPN_GROUP}")]
+        } else {
+            compile::tunnel_nameservers(resolver)
+        };
+        dns.insert("nameserver".into(), json!(nameservers));
     }
     cfg
 }
@@ -629,7 +644,7 @@ fn full_configuration_preserves_blocks_and_tunnels_everything_else() {
         "rules": ["IP-CIDR,192.168.0.0/16,DIRECT,no-resolve", "DOMAIN,bad.test,REJECT", "MATCH,DIRECT"],
         "dns": {"nameserver-policy": {"x": "1.1.1.1"}, "direct-nameserver": ["1.1.1.1"]}
     });
-    let config = full_core_config(cfg);
+    let config = full_core_config(cfg, klick_core::TunResolver::Auto);
     assert_eq!(config["rules"], json!(["DOMAIN,bad.test,REJECT", format!("MATCH,{VPN_GROUP}")]));
     assert_eq!(config["listeners"], json!([{"proxy": VPN_GROUP}]));
     assert!(config["dns"].get("nameserver-policy").is_none());
@@ -646,6 +661,7 @@ impl Engine {
         #[cfg(windows)]
         self.restore_full_kill_switch();
         self.apply_killswitch().await;
+        self.record_connection_event("service_started", None);
         let mut full_watchdog = {
             let mut tick = tokio::time::interval(Duration::from_secs(5));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -792,6 +808,7 @@ impl Engine {
                 Ok(self.view_json())
             }
             Command::Status => Ok(self.view_json()),
+            Command::ConnectionJournal => serde_json::to_value(&self.connection_journal).map_err(internal),
             Command::Connect => {
                 self.connect().await?;
                 Ok(self.view_json())
@@ -1078,6 +1095,7 @@ impl Engine {
         // Соединения ушли через прежний адрес: ядро их не закрывает само, и программы висят до тайм-аутов
         // (у UDP-серверов — WireGuard, Hysteria2 — сброса нет вовсе). Закрыть — откроют новые сразу.
         if moved {
+            self.record_connection_event("network_changed", None);
             // QUIC-сессию Hysteria2 здесь заново не открываем: в проверке на настоящих серверах её прежняя
             // сессия переживала обрыв, а новое рукопожатие на слабом сервере само висело по 5 с.
             if let Some(api) = self.api() {
@@ -1218,6 +1236,14 @@ impl Engine {
     }
 
     async fn set_preferences(&mut self, p: Preferences) -> Result<Value, ErrorInfo> {
+        if let Some(options) = p.tun_options {
+            if !cfg!(windows) || !options.is_valid() {
+                return Err(ErrorInfo::new("input.bad_tun_options"));
+            }
+            if options != self.settings.tun_options && (self.running.is_some() || self.vpn != VpnState::Off) {
+                return Err(ErrorInfo::new("tun.disconnect_first"));
+            }
+        }
         if let Some(lang) = &p.language {
             if lang != "ru" && lang != "en" {
                 return Err(ErrorInfo::with("input.bad_language", json!({ "language": lang })));
@@ -1226,11 +1252,15 @@ impl Engine {
         if p.appearance.as_ref().is_some_and(|a| !a.is_valid()) {
             return Err(ErrorInfo::new("input.bad_appearance"));
         }
+        let previous = self.settings.clone();
         let russia_before = self.settings.russia_direct;
         let preset_before = self.settings.blocked_preset;
         let browser_before = self.settings.browser_vpn;
         if let Some(value) = p.browser_vpn {
             self.settings.browser_vpn = value;
+        }
+        if let Some(options) = p.tun_options {
+            self.settings.tun_options = options;
         }
         if let Some(v) = p.blocked_preset {
             self.settings.blocked_preset = v;
@@ -1265,7 +1295,10 @@ impl Engine {
         if let Some(v) = p.language {
             self.settings.language = v;
         }
-        self.save()?;
+        if let Err(error) = self.save() {
+            self.settings = previous;
+            return Err(error);
+        }
         let changed = match self.settings.routing {
             Routing::AllVpn => russia_before != self.settings.russia_direct,
             Routing::Selected => preset_before != self.settings.blocked_preset,
@@ -1386,7 +1419,47 @@ impl Engine {
         self.emit(Event::Notice { code: code.into(), params });
     }
 
+    fn record_connection_event(&mut self, kind: &str, elapsed_ms: Option<u64>) {
+        if self.connection_journal.len() >= 80 {
+            self.connection_journal.pop_front();
+        }
+        self.connection_journal.push_back(ConnectionJournalEntry {
+            at: unix_now(),
+            kind: kind.into(),
+            full_kill_switch_active: self.full_kill_switch_active,
+            elapsed_ms,
+        });
+        let result = serde_json::to_vec(&self.connection_journal)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| storage::write_atomic(&self.paths.data.join("connection-journal.json"), &bytes));
+        if let Err(error) = result {
+            tracing::debug!("connection journal: {error:#}");
+        }
+    }
+
     fn set_state(&mut self, vpn: VpnState, error: Option<String>) {
+        if self.vpn != vpn {
+            match vpn {
+                VpnState::Reconnecting | VpnState::ServerDown | VpnState::Error => {
+                    self.disruption_since.get_or_insert_with(Instant::now);
+                    let kind = match vpn {
+                        VpnState::Reconnecting => "reconnecting",
+                        VpnState::ServerDown => "server_down",
+                        _ => "connection_error",
+                    };
+                    self.record_connection_event(kind, None);
+                }
+                VpnState::Connected => {
+                    let elapsed = self.disruption_since.take().map(|start| start.elapsed().as_millis() as u64);
+                    self.record_connection_event(if elapsed.is_some() { "recovered" } else { "connected" }, elapsed);
+                }
+                VpnState::Off => {
+                    self.disruption_since = None;
+                    self.record_connection_event("disconnected", None);
+                }
+                _ => {}
+            }
+        }
         self.vpn = vpn;
         self.error = error;
         self.emit_state();
@@ -1464,14 +1537,16 @@ impl Engine {
             return Err(e);
         }
         self.after_start().await;
-        // Windows: ядро изредка зависает в первые секунды после запуска TUN (mihomo #3300: процесс жив, API
-        // молчит). Страж заметил бы это через минуту; проверяем сразу и один раз перезапускаем.
+        // Windows: the core may answer while the virtual adapter is still missing.
+        // Try one restart, but never report a working TUN without both.
         #[cfg(windows)]
-        if capture == Capture::Tun && !self.core_answers().await {
-            tracing::warn!("ядро не отвечает после запуска TUN — перезапускаю");
-            if !self.restart_core().await {
-                self.set_state(VpnState::Error, Some("core.start_failed".into()));
-                return Err(ErrorInfo::new("core.start_failed"));
+        if capture == Capture::Tun && !(sys::tun_up() && self.core_answers().await) {
+            tracing::warn!("TUN или API ядра недоступны после запуска — перезапускаю");
+            if !(self.restart_core().await && sys::tun_up() && self.core_answers().await) {
+                self.disconnect().await;
+                let error = ErrorInfo::new("vpn.tun_unavailable");
+                self.set_state(VpnState::Error, Some(error.code.clone()));
+                return Err(error);
             }
         }
         // «Подключено» — как только ядро поднято. Первая проверка сервера идёт в фоне, как плановая: на
@@ -1664,7 +1739,7 @@ impl Engine {
         });
         #[cfg(windows)]
         let cfg = if self.settings.full_kill_switch {
-            full_core_config(cfg)
+            full_core_config(cfg, self.settings.tun_options.vpn_dns)
         } else {
             cfg
         };
@@ -2060,10 +2135,14 @@ impl Engine {
             self.save_runtime(false);
             return;
         }
+        self.disruption_since.get_or_insert_with(Instant::now);
+        self.record_connection_event("core_exited", None);
         if self.restarts < 3 {
             self.restarts += 1;
             if self.start_core(capture).await.is_ok() {
                 self.after_start().await;
+                let elapsed = self.disruption_since.take().map(|start| start.elapsed().as_millis() as u64);
+                self.record_connection_event("recovered", elapsed);
                 self.notice("core.restarted", json!({ "attempt": self.restarts }));
                 return;
             }

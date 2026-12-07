@@ -6,6 +6,7 @@ import { isIos, isMac } from '../lib/platform';
 import { useStore } from '../lib/store';
 import { systemDark } from '../lib/theme';
 import { About, KsPage, LogPage, More } from './Extra';
+import { TunSettings } from './TunSettings';
 import { Diag } from './Diag';
 import { Home } from './Home';
 import { Look } from './Look';
@@ -149,7 +150,9 @@ export function MainWindow() {
     setViewId,
   };
 
-  const backLabel = page === 'diag' && tab === 'routes' ? 'Маршруты' : page === 'diag' && tab === 'home' ? 'Главная' : 'Настройки';
+  const backLabel = (page === 'diag' || page === 'tun') && tab === 'routes'
+    ? 'Маршруты'
+    : page === 'diag' && tab === 'home' ? 'Главная' : 'Настройки';
   const last = store.toasts[store.toasts.length - 1];
 
   return (
@@ -168,6 +171,7 @@ export function MainWindow() {
             {page === 'log' ? <LogPage /> : null}
             {page === 'about' ? <About /> : null}
             {page === 'more' ? <More /> : null}
+            {page === 'tun' ? <TunSettings backLabel={backLabel} /> : null}
           </div>
         </div>
 

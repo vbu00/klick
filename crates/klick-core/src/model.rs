@@ -257,6 +257,51 @@ pub struct Connection {
     pub probe_share: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunStack {
+    #[default]
+    Gvisor,
+    Mixed,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunDnsMode {
+    #[default]
+    FakeIp,
+    RedirHost,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunResolver {
+    #[default]
+    Auto,
+    Cloudflare,
+    Quad9,
+    Yandex,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunOptions {
+    pub stack: TunStack,
+    pub mtu: Option<u16>,
+    pub dns_mode: TunDnsMode,
+    pub direct_dns: TunResolver,
+    pub vpn_dns: TunResolver,
+    pub dns_ipv6: bool,
+    pub browser_tcp: bool,
+}
+
+impl TunOptions {
+    pub fn is_valid(&self) -> bool {
+        self.mtu.is_none_or(|mtu| (1280..=9000).contains(&mtu))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -270,6 +315,7 @@ pub struct Settings {
     pub kill_switch: KillSwitch,
     pub full_kill_switch: bool,
     pub browser_vpn: bool,
+    pub tun_options: TunOptions,
     pub connections: Vec<Connection>,
     pub active_connection: Option<String>,
     pub on_server_down: ServerDownPolicy,
@@ -298,6 +344,7 @@ impl Default for Settings {
             kill_switch: KillSwitch::default(),
             full_kill_switch: false,
             browser_vpn: false,
+            tun_options: TunOptions::default(),
             connections: Vec::new(),
             active_connection: None,
             on_server_down: ServerDownPolicy::Reconnect,

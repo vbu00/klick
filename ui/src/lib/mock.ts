@@ -641,6 +641,7 @@ class MockService {
       case 'set_preferences': {
         const p = args.prefs ?? {};
         if (p.browser_vpn !== undefined) this.settings.browser_vpn = p.browser_vpn;
+        if (p.tun_options !== undefined) this.settings.tun_options = p.tun_options;
         if (p.blocked_preset !== undefined) this.settings.blocked_preset = p.blocked_preset;
         if (p.ru_domains !== undefined) this.settings.russia_direct.domains = p.ru_domains;
         if (p.ru_ips !== undefined) this.settings.russia_direct.ips = p.ru_ips;
@@ -795,6 +796,8 @@ class MockService {
         ];
         return this.running() ? list : [];
       }
+      case 'connection_journal':
+        return [];
       case 'ip_check': {
         await wait(1600);
         const tun = this.settings.mode === 'tun';

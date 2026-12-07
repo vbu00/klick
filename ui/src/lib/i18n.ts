@@ -147,6 +147,12 @@ export function errorText(code: string, params?: Params): string {
       return 'Полная защита недоступна: проверьте службу Base Filtering Engine (BFE) в Windows';
     case 'killswitch.no_programs':
       return isMac ? 'Программа не найдена' : 'В папке нет программ (.exe)';
+    case 'input.bad_tun_options':
+      return 'Проверьте параметры TUN. MTU должен быть от 1280 до 9000.';
+    case 'tun.disconnect_first':
+      return 'Отключите VPN перед сохранением параметров TUN.';
+    case 'vpn.tun_unavailable':
+      return 'Адаптер TUN или ядро не ответили после перезапуска. Проверьте настройки TUN и журнал.';
     case 'input.bad_appearance':
       return 'Такой темы нет';
     case 'update.disabled':

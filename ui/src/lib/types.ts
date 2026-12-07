@@ -112,6 +112,18 @@ export interface Rule {
   enabled?: boolean;
 }
 
+export type TunResolver = 'auto' | 'cloudflare' | 'quad9' | 'yandex';
+
+export interface TunOptions {
+  stack: 'gvisor' | 'mixed' | 'system';
+  mtu: number | null;
+  dns_mode: 'fake_ip' | 'redir_host';
+  direct_dns: TunResolver;
+  vpn_dns: TunResolver;
+  dns_ipv6: boolean;
+  browser_tcp: boolean;
+}
+
 export interface Settings {
   mode: Mode;
   routing: Routing;
@@ -124,6 +136,7 @@ export interface Settings {
   kill_switch: KillSwitch;
   full_kill_switch?: boolean;
   browser_vpn?: boolean;
+  tun_options?: TunOptions;
   russia_direct: { domains: boolean; ips: boolean };
   on_server_down: ServerDown;
   restore_on_logon: boolean;
@@ -171,6 +184,7 @@ export interface Appearance {
 /** Что можно поменять в настройках поведения: передаются только изменённые поля. */
 export interface Preferences {
   browser_vpn?: boolean;
+  tun_options?: TunOptions;
   blocked_preset?: boolean;
   ru_domains?: boolean;
   ru_ips?: boolean;

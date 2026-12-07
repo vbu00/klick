@@ -4,7 +4,7 @@ import { createContext, useContext } from 'react';
 
 export type TabKey = 'home' | 'routes' | 'custom';
 /** Страницы с кнопкой «назад»: из макета — «Оформление» и «Диагностика»; остальные — функции, которых в макете нет. */
-export type Page = 'look' | 'diag' | 'ks' | 'log' | 'about' | 'more';
+export type Page = 'look' | 'diag' | 'ks' | 'log' | 'about' | 'more' | 'tun';
 export type SheetName = 'speed' | 'add' | 'rules' | 'method' | 'conns';
 
 export interface DialogSpec {

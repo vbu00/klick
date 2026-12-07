@@ -10,6 +10,7 @@ import { unicodeDomain } from '../lib/rules';
 import { useStore } from '../lib/store';
 import type { ServerView } from '../lib/types';
 import { css } from './css';
+import { ConnectionJournal, PrivacyCheck, RouteCheck } from './DiagnosticsTools';
 import { cleanName, flagOf } from './flags';
 import { useLive } from './live';
 import { BackBtn, Cap, Group, ToggleRow, H1 } from './ui';
@@ -46,7 +47,7 @@ export function Diag({ backLabel }: { backLabel: string }) {
   const store = useStore();
   const win = useWin();
   const { settings, state, servers, probing, probeError, isRunning, catalog } = store;
-  const { fails } = useLive(true);
+  const { conns, fails } = useLive(true);
   const [, tick] = useState(0);
   useEffect(() => {
     if (probing == null) return;
@@ -82,6 +83,10 @@ export function Diag({ backLabel }: { backLabel: string }) {
     <div style={css('display: flex; flex-direction: column; animation: pushin .32s cubic-bezier(.2,.7,.2,1)')}>
       <BackBtn label={backLabel} onClick={win.back} />
       <H1>Диагностика</H1>
+
+      <RouteCheck settings={settings} state={state} catalog={catalog} connections={conns} />
+      <ConnectionJournal />
+      <PrivacyCheck />
 
       <Cap>Серверы</Cap>
       <div className="sf sq24" style={css('margin-top: 8px; padding: 16px')}>

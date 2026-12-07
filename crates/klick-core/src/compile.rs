@@ -4,7 +4,7 @@
 //! Порядок правил: локальная сеть → Kill Switch → программы → сервисы, домены, IP →
 //! готовые наборы → всё остальное. Срабатывает первое подходящее правило.
 
-use crate::model::{Catalog, Route, Routing, Rule, Settings, Target};
+use crate::model::{Catalog, Route, Routing, Rule, Settings, Target, TunDnsMode, TunOptions, TunResolver, TunStack};
 use crate::os::Os;
 use serde_json::{json, Map, Value};
 
@@ -99,6 +99,8 @@ pub struct CompileInput<'a> {
 pub fn compile(input: &CompileInput) -> Value {
     let s = input.settings;
     let layout = input.layout;
+    let windows_tun = layout.os == Os::Windows && input.capture == Capture::Tun;
+    let options = if windows_tun { s.tun_options } else { TunOptions::default() };
     let mut cfg = base(layout, input.provider_path);
 
     cfg.insert("mixed-port".into(), json!(layout.mixed_port));
@@ -125,38 +127,52 @@ pub fn compile(input: &CompileInput) -> Value {
         Some(sets) => compose(s, layout.os, set_rules(sets)),
         None => rules(s, input.catalog, layout.os),
     };
-    if s.browser_vpn && layout.os == Os::Windows && input.capture == Capture::Tun {
+    if windows_tun && (s.browser_vpn || options.browser_tcp) {
         // Keep explicit blocks. WebRTC can use arbitrary UDP/TCP ports, so
         // route supported browsers before direct exceptions and the fallback.
-        composed.retain(|rule| {
-            let blocks = rule.strip_suffix(",no-resolve").unwrap_or(rule).ends_with(",REJECT");
-            if blocks {
-                all.push(rule.clone());
-            }
-            !blocks
-        });
+        if s.browser_vpn {
+            composed.retain(|rule| {
+                let blocks = rule.strip_suffix(",no-resolve").unwrap_or(rule).ends_with(",REJECT");
+                if blocks {
+                    all.push(rule.clone());
+                }
+                !blocks
+            });
+        }
         for browser in ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "browser.exe", "chromium.exe"] {
-            all.push(format!("PROCESS-NAME,{browser},{VPN_GROUP}"));
+            if options.browser_tcp {
+                all.push(format!("AND,((PROCESS-NAME,{browser}),(NETWORK,UDP),(DST-PORT,443)),REJECT"));
+            }
+            if s.browser_vpn && !s.full_kill_switch {
+                all.push(format!("PROCESS-NAME,{browser},{VPN_GROUP}"));
+                // Mihomo skips proxies without UDP support. Stop before any DIRECT rule.
+                all.push(format!("AND,((PROCESS-NAME,{browser}),(NETWORK,UDP)),REJECT"));
+            }
         }
     }
     all.extend(composed);
     cfg.insert("rules".into(), Value::from(all));
-    cfg.insert("dns".into(), dns(s, input.catalog, layout.os, input.server_dns, user.as_deref()));
+    cfg.insert("dns".into(), dns(s, input.catalog, layout.os, input.server_dns, user.as_deref(), options));
     cfg.insert("sniffer".into(), sniffer());
     // iOS: адаптер поднимает расширение VPN по дескриптору туннеля от системы, а не по конфигу —
     // поэтому и перечитывание конфига его не трогает.
     if input.capture == Capture::Tun && layout.os != Os::Ios {
-        cfg.insert("tun".into(), tun(layout));
+        cfg.insert("tun".into(), tun(layout, options));
     }
     Value::Object(cfg)
 }
 
 /// Адаптер TUN. На macOS адаптер обязан называться `utunN`, и номер выбирает само ядро:
 /// своё имя ядро там отвергает. Служба находит адаптер по адресу 198.18.0.1.
-fn tun(layout: &CoreLayout) -> Value {
+fn tun(layout: &CoreLayout, options: TunOptions) -> Value {
+    let stack = match options.stack {
+        TunStack::Gvisor => "gvisor",
+        TunStack::Mixed => "mixed",
+        TunStack::System => "system",
+    };
     let mut tun = json!({
         "enable": true,
-        "stack": "gvisor",
+        "stack": stack,
         "auto-route": true,
         "auto-detect-interface": true,
         "strict-route": true,
@@ -164,6 +180,9 @@ fn tun(layout: &CoreLayout) -> Value {
     });
     if layout.os == Os::Windows {
         tun["device"] = json!(layout.tun_device);
+        if let Some(mtu) = options.mtu.filter(|_| options.is_valid()) {
+            tun["mtu"] = json!(mtu);
+        }
     }
     tun
 }
@@ -669,9 +688,23 @@ fn proxy_server_dns(os: Os, server_dns: &[String]) -> Value {
     }
 }
 
-fn dns(s: &Settings, catalog: &Catalog, os: Os, server_dns: &[String], user: Option<&[UserSet]>) -> Value {
-    let foreign: Vec<String> = DNS_FOREIGN.iter().map(|u| format!("{u}#{VPN_GROUP}")).collect();
-    let ru: Vec<String> = DNS_RU.iter().map(|u| u.to_string()).collect();
+fn resolver(choice: TunResolver, defaults: &[&str]) -> Vec<String> {
+    let endpoints: &[&str] = match choice {
+        TunResolver::Auto => defaults,
+        TunResolver::Cloudflare => &["https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"],
+        TunResolver::Quad9 => &["tls://9.9.9.9", "tls://149.112.112.112"],
+        TunResolver::Yandex => &["tls://77.88.8.8", "tls://77.88.8.1"],
+    };
+    endpoints.iter().map(|endpoint| endpoint.to_string()).collect()
+}
+
+pub fn tunnel_nameservers(choice: TunResolver) -> Vec<String> {
+    resolver(choice, &DNS_FOREIGN).iter().map(|u| format!("{u}#{VPN_GROUP}")).collect()
+}
+
+fn dns(s: &Settings, catalog: &Catalog, os: Os, server_dns: &[String], user: Option<&[UserSet]>, options: TunOptions) -> Value {
+    let foreign = tunnel_nameservers(options.vpn_dns);
+    let ru = resolver(options.direct_dns, &DNS_RU);
     let mut policy = Map::new();
     let nameserver = match s.routing {
         Routing::Selected => {
@@ -712,8 +745,8 @@ fn dns(s: &Settings, catalog: &Catalog, os: Os, server_dns: &[String], user: Opt
     }
     json!({
         "enable": true,
-        "ipv6": false,
-        "enhanced-mode": "fake-ip",
+        "ipv6": options.dns_ipv6,
+        "enhanced-mode": match options.dns_mode { TunDnsMode::FakeIp => "fake-ip", TunDnsMode::RedirHost => "redir-host" },
         "fake-ip-range": "198.18.0.1/16",
         "fake-ip-filter": fake_ip_filter,
         "default-nameserver": ["77.88.8.8", "1.1.1.1"],
@@ -721,7 +754,11 @@ fn dns(s: &Settings, catalog: &Catalog, os: Os, server_dns: &[String], user: Opt
         "nameserver-policy": policy,
         "direct-nameserver": ru,
         // Адреса самих серверов — напрямую.
-        "proxy-server-nameserver": proxy_server_dns(os, server_dns),
+        "proxy-server-nameserver": if options.direct_dns == TunResolver::Auto {
+            proxy_server_dns(os, server_dns)
+        } else {
+            json!(ru)
+        },
     })
 }
 
@@ -875,7 +912,7 @@ mod tests {
         let providers = rule_providers(&s, &sets(), None);
         assert!(providers.get(SET_RU_DOMAINS).is_none());
         assert!(providers.get(SET_BLOCKED_COMMUNITY).is_some(), "российские адреса напрямую — заблокированное раньше них через VPN");
-        assert!(dns(&s, &catalog(), Os::Windows, &[], None)["nameserver-policy"].as_object().unwrap().is_empty());
+        assert!(dns(&s, &catalog(), Os::Windows, &[], None, TunOptions::default())["nameserver-policy"].as_object().unwrap().is_empty());
 
         s.russia_direct.ips = false;
         let r = rules(&s, &catalog(), Os::Windows);
@@ -947,7 +984,7 @@ mod tests {
     fn dns_asks_blocked_names_through_vpn() {
         let mut s = Settings::default();
         s.lists.selected.push(Rule { target: Target::Domain("claude.ai".into()), route: Route::Vpn, enabled: true });
-        let d = dns(&s, &catalog(), Os::Windows, &[], None);
+        let d = dns(&s, &catalog(), Os::Windows, &[], None, TunOptions::default());
         assert_eq!(d["nameserver"][0], "tls://77.88.8.8:853");
         assert_eq!(d["nameserver-policy"]["+.claude.ai"][0], "https://1.1.1.1/dns-query#klick-vpn");
         assert!(d["nameserver-policy"][format!("rule-set:{SET_BLOCKED_DOMAINS}")].is_array());
@@ -961,14 +998,14 @@ mod tests {
         let r = rules(&s, &catalog(), Os::Windows);
         assert!(!r.iter().any(|x| x.contains("claude.ai")), "выключенное правило не работает");
         assert!(r.iter().any(|x| x == "DOMAIN-SUFFIX,chatgpt.com,klick-vpn"));
-        assert!(dns(&s, &catalog(), Os::Windows, &[], None)["nameserver-policy"].get("+.claude.ai").is_none());
+        assert!(dns(&s, &catalog(), Os::Windows, &[], None, TunOptions::default())["nameserver-policy"].get("+.claude.ai").is_none());
 
         s.blocked_preset = false;
         let r = rules(&s, &catalog(), Os::Windows);
         assert!(!r.iter().any(|x| x.contains(SET_BLOCKED_DOMAINS) || x.contains(SET_BLOCKED_IPS) || x.contains(SET_BLOCKED_COMMUNITY)));
         assert_eq!(r.last().unwrap(), "MATCH,DIRECT");
         assert_eq!(rule_providers(&s, &sets(), None), json!({}));
-        assert!(dns(&s, &catalog(), Os::Windows, &[], None)["nameserver-policy"].get(format!("rule-set:{SET_BLOCKED_DOMAINS}")).is_none());
+        assert!(dns(&s, &catalog(), Os::Windows, &[], None, TunOptions::default())["nameserver-policy"].get(format!("rule-set:{SET_BLOCKED_DOMAINS}")).is_none());
     }
 
     #[test]
@@ -993,12 +1030,51 @@ mod tests {
         let (c, l, st) = (catalog(), layout(), sets());
         let build = |capture| compile(&CompileInput { settings: &s, catalog: &c, layout: &l, capture, provider_path: "providers/a.txt", sets: &st, server_dns: &[] });
         let name = format!("PROCESS-NAME,msedge.exe,{VPN_GROUP}");
+        let fallback = "AND,((PROCESS-NAME,msedge.exe),(NETWORK,UDP)),REJECT";
         let tun = build(Capture::Tun);
         let rules = tun["rules"].as_array().unwrap();
         let browser = rules.iter().position(|rule| rule == &name).unwrap();
         let direct = rules.iter().position(|rule| rule == "MATCH,DIRECT").unwrap();
-        assert!(browser < direct);
-        assert!(!build(Capture::Proxy)["rules"].as_array().unwrap().iter().any(|rule| rule == &name));
+        assert_eq!(rules[browser + 1], fallback);
+        assert!(browser + 1 < direct);
+        assert!(!build(Capture::Proxy)["rules"].as_array().unwrap().iter().any(|rule| rule == &name || rule == fallback));
+    }
+
+    #[test]
+    fn windows_tun_options_keep_dns_capture_and_scope_tcp_fallback() {
+        let s = Settings {
+            browser_vpn: true,
+            tun_options: TunOptions {
+                stack: TunStack::Mixed,
+                mtu: Some(1280),
+                dns_mode: TunDnsMode::RedirHost,
+                direct_dns: TunResolver::Quad9,
+                vpn_dns: TunResolver::Cloudflare,
+                dns_ipv6: true,
+                browser_tcp: true,
+            },
+            ..Settings::default()
+        };
+        let (c, l, st) = (catalog(), layout(), sets());
+        let build = |settings, capture| compile(&CompileInput {
+            settings, catalog: &c, layout: &l, capture, provider_path: "providers/a.txt", sets: &st, server_dns: &[],
+        });
+        let cfg = build(&s, Capture::Tun);
+        assert_eq!(cfg["tun"]["stack"], "mixed");
+        assert_eq!(cfg["tun"]["mtu"], 1280);
+        assert_eq!(cfg["tun"]["strict-route"], true);
+        assert_eq!(cfg["dns"]["enhanced-mode"], "redir-host");
+        assert_eq!(cfg["dns"]["ipv6"], true);
+        assert_eq!(cfg["dns"]["direct-nameserver"][0], "tls://9.9.9.9");
+        assert_eq!(tunnel_nameservers(s.tun_options.vpn_dns)[0], "https://1.1.1.1/dns-query#klick-vpn");
+        let quic = "AND,((PROCESS-NAME,msedge.exe),(NETWORK,UDP),(DST-PORT,443)),REJECT";
+        assert!(cfg["rules"].as_array().unwrap().iter().any(|rule| rule == quic));
+        let proxy = build(&s, Capture::Proxy);
+        assert_eq!(proxy["dns"]["enhanced-mode"], "fake-ip");
+        assert!(!proxy["rules"].as_array().unwrap().iter().any(|rule| rule == quic));
+        let protected = Settings { full_kill_switch: true, ..s.clone() };
+        let full = build(&protected, Capture::Tun);
+        assert!(!full["rules"].as_array().unwrap().iter().any(|rule| rule == "AND,((PROCESS-NAME,msedge.exe),(NETWORK,UDP)),REJECT"));
     }
 
     fn mac_layout() -> CoreLayout {

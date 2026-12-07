@@ -1,7 +1,7 @@
 // «Настройки» по макету: Подключение, Приложение, Помощь и строка версий внизу.
 
 import { useEffect, useState } from 'react';
-import { isIos, isMac, TRAY_NAME } from '../lib/platform';
+import { isIos, isMac, PLATFORM, TRAY_NAME } from '../lib/platform';
 import { useStore } from '../lib/store';
 import type { AboutView } from '../lib/types';
 import { css } from './css';
@@ -92,6 +92,7 @@ export function SettingsTab() {
         {[
           // iOS: только VPN, Kill Switch по программам и автозапуска там нет.
           isIos ? null : <NavRow key="m" title="Способ подключения" sub={tun ? 'Весь трафик компьютера' : isMac ? 'Только программы, которые слушают macOS' : 'Только программы, которые слушают Windows'} value={tun ? 'VPN (TUN)' : 'Прокси'} onClick={() => win.openSheet('method')} />,
+          PLATFORM === 'win' ? <NavRow key="tun" title="Настройки TUN" sub="Сетевой стек, MTU, DNS и QUIC" onClick={() => win.open('tun')} /> : null,
           isIos ? null : <ToggleRow key="k" title="Kill Switch" sub={ksSub} on={ks.enabled || !!store.state?.full_kill_switch_active} onChange={(v) => (settings.full_kill_switch || (v && !ks.programs.length) ? win.open('ks') : void store.ksSet(v))} onOpen={() => win.open('ks')} />,
           isIos ? null : <ToggleRow key="a" title={autostartTitle} sub={`Свёрнутым в ${TRAY_NAME}, с последней подпиской`} on={!!autostart} onChange={(v) => void setAuto(v)} />,
           <ToggleRow key="u" title="Обновлять подписки сами" sub="Серверы, лимит и срок — раз в 12 часов" on={settings.auto_update} onChange={(v) => void store.setPrefs({ auto_update: v })} />,

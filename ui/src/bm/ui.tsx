@@ -173,15 +173,15 @@ export function ToggleRow({ title, sub, on, onChange, onOpen }: { title: string;
 }
 
 /** Строка настроек со стрелкой. */
-export function NavRow({ title, sub, value, onClick }: { title: string; sub: ReactNode; value?: ReactNode; onClick: () => void }) {
+export function NavRow({ title, sub, value, onClick, showChevron = true }: { title: string; sub?: ReactNode; value?: ReactNode; onClick: () => void; showChevron?: boolean }) {
   return (
     <button onClick={onClick} className="rrow" style={css('padding: 14px 0; cursor: pointer')}>
       <span style={css('flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px')}>
         <span style={css('font-size: 14px; line-height: 18px; font-weight: 500')}>{title}</span>
-        <span style={css('font-size: 12.5px; line-height: 16px; color: var(--text2)')}>{sub}</span>
+        {sub ? <span style={css('font-size: 12.5px; line-height: 16px; color: var(--text2)')}>{sub}</span> : null}
       </span>
       <span style={css('font-size: 13.5px; color: var(--text2)')}>{value ?? ''}</span>
-      <Chevron />
+      {showChevron && <Chevron />}
     </button>
   );
 }
@@ -199,6 +199,17 @@ export function Group({ children, style }: { children: (ReactNode | null)[]; sty
       ))}
     </div>
   );
+}
+
+export function FormRow({ label, children }: { label: string; children: ReactNode }) {
+  return <label className="rrow">
+    <span style={css('flex: 1; min-width: 0; font-size: 14px; font-weight: 500')}>{label}</span>
+    {children}
+  </label>;
+}
+
+export function ActionButton({ children, onClick, disabled }: { children: ReactNode; onClick: () => void; disabled?: boolean }) {
+  return <button type="button" className="tp bm-action" onClick={onClick} disabled={disabled}>{children}</button>;
 }
 
 /** Сегменты с ползунком, как «По ссылке / Из файла». */

@@ -6,7 +6,7 @@ import type { Routing, Target } from '../lib/types';
 import { css } from './css';
 import { TAG, appsText, connsText, metaOf, tagOf, useLive } from './live';
 import { plural } from './model';
-import { Cap, Chevron, H1, Letter, Switch, tintOf as tintFor } from './ui';
+import { Cap, Chevron, H1, Letter, NavRow, Switch, tintOf as tintFor } from './ui';
 import { useWin } from './win';
 
 /** Сервисы из макета: id в каталоге, название, цвет плитки. */
@@ -101,10 +101,11 @@ export function Routes() {
           <div className="rrow">
             <span style={css('flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px')}>
               <span style={css('font-size: 14px; font-weight: 500')}>Браузеры через VPN</span>
-              <span className="note">{settings.mode === 'tun' ? 'Включая WebRTC в поддерживаемых браузерах' : 'Для WebRTC нужен режим VPN (TUN)'}</span>
+              <span className="note">{settings.mode === 'tun' ? 'Включая WebRTC. Если сервер не поддерживает UDP, браузерный UDP блокируется.' : 'Для WebRTC нужен режим VPN (TUN)'}</span>
             </span>
             <Switch label="Браузеры через VPN" on={!!settings.browser_vpn || !!settings.full_kill_switch} disabled={settings.mode !== 'tun' || !!settings.full_kill_switch} onChange={(v) => void store.setPrefs({ browser_vpn: v }).then(saved)} />
           </div>
+          <NavRow title="Настройки TUN" sub="Стек, MTU, DNS и совместимость браузера" onClick={() => win.open('tun')} />
         </div>
       )}
 
