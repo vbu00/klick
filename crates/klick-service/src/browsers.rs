@@ -4,7 +4,11 @@
 
 use serde_json::Value;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Ограничение на размер читаемых файлов профилей браузеров (4 МиБ), чтобы служба SYSTEM не выделила лишнюю память.
+const MAX_BROWSER_FILE_BYTES: usize = 4 << 20;
 
 /// Кто перехватил прокси и в каком браузере.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,9 +77,41 @@ fn chromium_profiles(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn read_bounded_string(path: &Path, limit: usize) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(limit));
+    file.take((limit + 1) as u64).read_to_end(&mut buf).ok()?;
+    if buf.len() > limit {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn read_json(path: &Path) -> Option<Value> {
-    let text = fs::read_to_string(path).ok()?;
+    let text = read_bounded_string(path, MAX_BROWSER_FILE_BYTES)?;
     serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+fn valid_extension_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', '\0']) && !id.contains("..")
+}
+
+/// Проверка `default_locale` по шаблону `^[A-Za-z]{2,3}([_-][A-Za-z0-9]{2,8})?$`.
+fn valid_locale(locale: &str) -> bool {
+    let (lang, region) = match locale.split_once(['_', '-']) {
+        Some((l, r)) => (l, Some(r)),
+        None => (locale, None),
+    };
+    let lang_ok = (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_alphabetic());
+    let region_ok = match region {
+        None => true,
+        Some(r) => (2..=8).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric()),
+    };
+    lang_ok && region_ok
 }
 
 /// Расширения профиля, которые сейчас задают прокси браузера (не «как в системе») и включены.
@@ -95,7 +131,8 @@ fn chromium_profile(profile: &Path) -> Vec<String> {
         let disabled = entries.iter().any(|s| disabled(s));
         if sets_proxy && !disabled {
             let name = entries.iter().find_map(|s| s.pointer("/manifest/name").and_then(Value::as_str).filter(|n| !n.starts_with("__MSG_")).map(str::to_string));
-            out.push(name.unwrap_or_else(|| extension_name(&profile.join("Extensions").join(&id)).unwrap_or(id)));
+            let resolved = name.or_else(|| valid_extension_id(&id).then(|| extension_name(&profile.join("Extensions").join(&id))).flatten());
+            out.push(resolved.unwrap_or(id));
         }
     }
     out
@@ -126,8 +163,15 @@ fn extension_name(dir: &Path) -> Option<String> {
     let manifest = read_json(&ver.join("manifest.json"))?;
     let name = manifest.get("name").and_then(Value::as_str)?;
     let Some(key) = name.strip_prefix("__MSG_").and_then(|n| n.strip_suffix("__")) else { return Some(name.to_string()) };
-    let default = manifest.get("default_locale").and_then(Value::as_str).unwrap_or("en");
-    for locale in ["ru", default, "en"] {
+    let default = manifest.get("default_locale").and_then(Value::as_str).filter(|l| valid_locale(l));
+    let mut locales = vec!["ru"];
+    if let Some(d) = default {
+        if d != "ru" && d != "en" {
+            locales.push(d);
+        }
+    }
+    locales.push("en");
+    for locale in locales {
         if let Some(Value::Object(m)) = read_json(&ver.join("_locales").join(locale).join("messages.json")) {
             if let Some(msg) = m.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v.get("message")).and_then(Value::as_str) {
                 return Some(msg.to_string());
@@ -154,7 +198,7 @@ fn firefox_profile(profile: &Path) -> Vec<String> {
     }
     // network.proxy.type: 5 (по умолчанию) — системный прокси; 0 — без прокси; 1, 2, 4 — свои.
     if out.is_empty() {
-        let prefs = fs::read_to_string(profile.join("prefs.js")).unwrap_or_default();
+        let prefs = read_bounded_string(&profile.join("prefs.js"), MAX_BROWSER_FILE_BYTES).unwrap_or_default();
         let kind = prefs.lines().find_map(|l| l.strip_prefix("user_pref(\"network.proxy.type\",").map(|r| r.trim().trim_end_matches(");").trim().to_string()));
         if kind.is_some_and(|k| k != "5") {
             out.push("свои настройки прокси".into());
@@ -232,6 +276,48 @@ mod tests {
         let mut found: Vec<String> = scan_user(&home).into_iter().map(|h| h.what).collect();
         found.sort();
         assert_eq!(found, vec!["Browsec".to_string(), "свои настройки прокси".to_string()]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn locale_validation_blocks_path_traversal() {
+        for ok in ["en", "ru", "fil", "zh_CN", "pt-BR", "es-419", "zh_Hans"] {
+            assert!(valid_locale(ok), "{ok} should be valid");
+        }
+        for bad in ["", "e", "abcd", "..", "../../evil", "en/../../x", "en\\..\\x", "en_", "en-123456789", "en_US_x"] {
+            assert!(!valid_locale(bad), "{bad} should be rejected");
+        }
+
+        let home = tmp("traversal");
+        let p = chrome_profile(&home, json!({ "ext1": { "preferences": { "proxy": { "mode": "pac_script" } } } }));
+        let ver = p.join(r"Extensions\ext1\1.0.0_0");
+        fs::create_dir_all(ver.join("_locales")).unwrap();
+        fs::write(home.join("messages.json"), json!({ "NAME": { "message": "ESCAPED" } }).to_string()).unwrap();
+        fs::write(
+            ver.join("manifest.json"),
+            json!({ "name": "__MSG_name__", "default_locale": "../../../../../../.." }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(scan_user(&home), vec![Hijack { browser: "Chrome".into(), what: "ext1".into() }]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn oversized_browser_files_are_ignored() {
+        let home = tmp("oversized");
+        let p = home.join(r"AppData\Local\Google\Chrome\User Data\Default");
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("Preferences"), "{}").unwrap();
+        let big = vec![b' '; MAX_BROWSER_FILE_BYTES + 1];
+        fs::write(p.join("Secure Preferences"), &big).unwrap();
+        assert!(read_json(&p.join("Secure Preferences")).is_none());
+
+        let ff = home.join(r"AppData\Roaming\Mozilla\Firefox\Profiles\big.default");
+        fs::create_dir_all(&ff).unwrap();
+        let mut big_prefs = b"user_pref(\"network.proxy.type\", 1);\n".to_vec();
+        big_prefs.resize(MAX_BROWSER_FILE_BYTES + 1, b' ');
+        fs::write(ff.join("prefs.js"), &big_prefs).unwrap();
+        assert!(scan_user(&home).is_empty());
         let _ = fs::remove_dir_all(&home);
     }
 }
