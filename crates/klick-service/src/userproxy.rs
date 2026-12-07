@@ -3,7 +3,7 @@
 //! служба — страховка: чтобы режим «Системный прокси» работал без окна и прокси не остался
 //! смотреть на выключенный порт.
 
-use crate::win::wide;
+use crate::win::{active_session, wide};
 use klick_proto::SystemProxy;
 use std::ffi::c_void;
 use windows::core::{PCWSTR, PWSTR};
@@ -11,9 +11,7 @@ use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, 
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
 use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_USERS, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ, REG_VALUE_TYPE};
-use windows::Win32::System::RemoteDesktop::{
-    WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTSActive, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
-};
+use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -26,15 +24,28 @@ pub struct Saved {
     bypass: Option<String>,
 }
 
+fn read_saved(key: &Key, p: &SystemProxy) -> (Saved, bool) {
+    let saved = Saved { enable: key.dword("ProxyEnable").unwrap_or(0), server: key.string("ProxyServer"), bypass: key.string("ProxyOverride") };
+    let ours = format!("{}:{}", p.host, p.port);
+    let already_ours = saved.enable == 1 && saved.server.as_deref() == Some(ours.as_str());
+    (if already_ours { Saved::default() } else { saved }, already_ours)
+}
+
+/// Запомнить текущие настройки прокси пользователя, не меняя реестр.
+pub fn snapshot(p: &SystemProxy) -> Option<Saved> {
+    let key = open_user_key()?;
+    Some(read_saved(&key, p).0)
+}
+
 /// Поставить прокси пользователю, который сейчас за компьютером. `None` — никто не вошёл
 /// (или служба запущена не от имени системы, как в разработке).
 pub fn apply(p: &SystemProxy) -> Option<Saved> {
     let key = open_user_key()?;
-    let saved = Saved { enable: key.dword("ProxyEnable").unwrap_or(0), server: key.string("ProxyServer"), bypass: key.string("ProxyOverride") };
-    let ours = format!("{}:{}", p.host, p.port);
-    if saved.enable == 1 && saved.server.as_deref() == Some(ours.as_str()) {
-        return Some(Saved::default());
+    let (saved, already_ours) = read_saved(&key, p);
+    if already_ours {
+        return Some(saved);
     }
+    let ours = format!("{}:{}", p.host, p.port);
     key.set_string("ProxyServer", &ours);
     key.set_string("ProxyOverride", &p.bypass.join(";"));
     key.set_dword("ProxyEnable", 1);
@@ -126,21 +137,6 @@ fn open_user_key() -> Option<Key> {
     let mut key = HKEY::default();
     let rc = unsafe { RegOpenKeyExW(HKEY_USERS, PCWSTR(path.as_ptr()), 0, KEY_READ | KEY_WRITE, &mut key) };
     (rc == ERROR_SUCCESS).then_some(Key(key))
-}
-
-/// Сеанс, в котором сейчас работают: активный, а не обязательно «консольный» — через удалённый
-/// рабочий стол (и в Песочнице Windows) человек сидит в удалённом сеансе.
-fn active_session() -> Option<u32> {
-    unsafe {
-        let mut list: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
-        let mut count = 0u32;
-        let mut found = None;
-        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut list, &mut count).is_ok() && !list.is_null() {
-            found = std::slice::from_raw_parts(list, count as usize).iter().find(|s| s.State == WTSActive && s.SessionId != 0).map(|s| s.SessionId);
-            WTSFreeMemory(list as *mut c_void);
-        }
-        found.or_else(|| Some(WTSGetActiveConsoleSessionId()).filter(|s| *s != u32::MAX))
-    }
 }
 
 /// SID пользователя, который сидит за компьютером. Токен сеанса выдают только службе от имени системы.

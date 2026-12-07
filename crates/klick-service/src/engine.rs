@@ -109,6 +109,11 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(tx: mpsc::Sender<Msg>, events: broadcast::Sender<Event>) -> Self {
+        Self { tx, events }
+    }
+
     pub async fn call(&self, cmd: Command) -> Result<Value, ErrorInfo> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Msg::Cmd(cmd, tx)).await.map_err(|_| ErrorInfo::new("service.stopping"))?;
@@ -254,8 +259,9 @@ pub struct Engine {
     connection_journal: VecDeque<ConnectionJournalEntry>,
     disruption_since: Option<Instant>,
     #[cfg(windows)]
-    full_runtime: Option<Mutex<full::Runtime>>,
+    full_runtime: Option<Arc<Mutex<full::Runtime>>>,
     full_kill_switch_active: bool,
+    check_direct_auth: (String, String),
     /// Режим системного прокси: папки программ из Kill Switch, которые за этот сеанс пытались выйти
     /// мимо прокси kl!ck (и остались без сети), и с какого момента смотреть события брандмауэра.
     #[cfg(windows)]
@@ -436,6 +442,8 @@ pub fn spawn(paths: Paths, profile: Profile) -> anyhow::Result<(EngineHandle, to
     while connection_journal.len() > 80 {
         connection_journal.pop_front();
     }
+    let check_direct_auth = (format!("klick-{}", &random_secret()[..12]), random_secret());
+    ipcheck::set_default_direct_auth(check_direct_auth.clone());
     let engine = Engine {
         paths,
         profile,
@@ -495,6 +503,7 @@ pub fn spawn(paths: Paths, profile: Profile) -> anyhow::Result<(EngineHandle, to
         #[cfg(windows)]
         full_runtime: None,
         full_kill_switch_active: false,
+        check_direct_auth,
         #[cfg(windows)]
         no_proxy: HashSet::new(),
         #[cfg(windows)]
@@ -659,7 +668,7 @@ pub fn unix_now() -> i64 {
 impl Engine {
     async fn run(mut self, mut rx: mpsc::Receiver<Msg>) {
         #[cfg(windows)]
-        self.restore_full_kill_switch();
+        self.restore_full_kill_switch().await;
         self.apply_killswitch().await;
         self.record_connection_event("service_started", None);
         let mut full_watchdog = {
@@ -906,7 +915,7 @@ impl Engine {
             }
             Command::FullKillSwitchSet { enabled } => {
                 #[cfg(windows)]
-                return self.set_full_kill_switch(enabled);
+                return self.set_full_kill_switch(enabled).await;
                 #[cfg(not(windows))]
                 {
                     let _ = enabled;
@@ -1204,12 +1213,11 @@ impl Engine {
     }
 
     fn ip_plan(&self) -> Plan {
-        Plan {
-            vpn_port: self.running.as_ref().map(|r| r.layout.check_vpn_port),
-            direct_port: self.running.as_ref().map(|r| r.layout.check_direct_port),
-            tun: self.running.as_ref().is_some_and(|r| r.capture == Capture::Tun),
-            all_vpn: self.settings.routing == Routing::AllVpn,
-        }
+        let capture = self.running.as_ref().map(|r| r.capture);
+        let os = self.running.as_ref().map_or(Os::CURRENT, |r| r.layout.os);
+        let vpn_port = self.running.as_ref().map(|r| r.layout.check_vpn_port);
+        let direct_port = self.running.as_ref().map(|r| r.layout.check_direct_port);
+        build_ip_plan(capture, os, &self.settings, vpn_port, direct_port, &self.check_direct_auth)
     }
 
     /// Предупреждения ядра о неудачных соединениях — в память для «Не открывается?».
@@ -1411,7 +1419,7 @@ impl Engine {
     }
 
     fn emit_state(&self) {
-        self.emit(Event::State { state: self.view() });
+        self.emit(crate::pipe::redact_event(Event::State { state: self.view() }));
     }
 
     fn notice(&self, code: &str, params: Value) {
@@ -1615,7 +1623,7 @@ impl Engine {
         let result = self.launch_core(capture).await;
         #[cfg(windows)]
         if result.is_err() {
-            self.full_runtime = None;
+            self.clear_full_runtime().await;
         }
         // macOS: запуск не удался — адаптер сразу отдаём стражу Kill Switch, а не ждём сторожа:
         // пока TUN ничей, pf не выпускает в интернет ни одну программу пользователя.
@@ -1660,13 +1668,13 @@ impl Engine {
         }
         #[cfg(windows)]
         let full_peers = if self.settings.full_kill_switch {
-            self.full_runtime = None;
+            self.clear_full_runtime().await;
             if capture != Capture::Tun {
                 return Err(ErrorInfo::new("killswitch.full_requires_tun"));
             }
-            self.ensure_full_kill_switch()?;
+            self.ensure_full_kill_switch().await?;
             let peers = self.full_endpoints(&conn_id)?;
-            self.set_full_runtime(&peers, None)?;
+            self.set_full_runtime(&peers, None).await?;
             Some(peers)
         } else {
             None
@@ -1699,9 +1707,10 @@ impl Engine {
         }
         #[cfg(windows)]
         if let Some(peers) = full_peers {
-            let result = crate::win::interface_luid(TUN_DEVICE)
-                .ok_or_else(|| ErrorInfo::new("killswitch.full_unavailable"))
-                .and_then(|luid| self.set_full_runtime(&peers, Some(luid)));
+            let result = match crate::win::interface_luid(TUN_DEVICE) {
+                Some(luid) => self.set_full_runtime(&peers, Some(luid)).await,
+                None => Err(ErrorInfo::new("killswitch.full_unavailable")),
+            };
             if result.is_err() {
                 self.stop_core().await;
             }
@@ -1782,24 +1791,36 @@ impl Engine {
             self.set_dns_override(true).await;
         }
         if self.settings.mode == Mode::SysProxy {
-            let spec = self.proxy_spec();
-            self.emit(Event::ProxyApply { host: spec.host.clone(), port: spec.port, bypass: spec.bypass.clone() });
-            self.proxy_applied = true;
-            // macOS: настройки сети общие и меняются с правами администратора — прокси всегда ставит служба.
-            #[cfg(unix)]
-            self.netconf_proxy(Some(spec)).await;
-            // Окна нет — прокси пользователю ставит служба.
-            #[cfg(windows)]
-            if self.events.receiver_count() == 0 && self.user_proxy_saved.is_none() {
-                self.user_proxy_saved = userproxy::apply(&spec);
-                if let Some(saved) = &self.user_proxy_saved {
-                    tracing::info!("окна нет: системный прокси пользователю поставила служба");
-                    if let Ok(bytes) = serde_json::to_vec(saved) {
-                        let _ = storage::write_atomic(&self.paths.data.join("user-proxy.json"), &bytes);
-                    }
-                }
-            }
+            self.apply_sysproxy().await;
         }
+    }
+
+    async fn apply_sysproxy(&mut self) {
+        let spec = self.proxy_spec();
+        // Всегда сохраняем маркер до отправки события окну (независимо от receiver_count):
+        // если окно позже выйдет или упадёт, служба при отключении снимет прокси сама.
+        #[cfg(windows)]
+        {
+            let saved = if self.events.receiver_count() == 0 {
+                let s = userproxy::apply(&spec);
+                if s.is_some() {
+                    tracing::info!("окна нет: системный прокси пользователю поставила служба");
+                }
+                s
+            } else {
+                userproxy::snapshot(&spec)
+            };
+            if self.user_proxy_saved.is_none() {
+                self.user_proxy_saved = saved;
+            }
+            let marker_saved = self.user_proxy_saved.clone().unwrap_or_default();
+            save_user_proxy_marker(&self.paths.data, &marker_saved);
+        }
+        self.emit(Event::ProxyApply { host: spec.host.clone(), port: spec.port, bypass: spec.bypass.clone() });
+        self.proxy_applied = true;
+        // macOS: настройки сети общие и меняются с правами администратора — прокси всегда ставит служба.
+        #[cfg(unix)]
+        self.netconf_proxy(Some(spec)).await;
     }
 
     /// Снять прокси, оставшийся с прошлого запуска. Отметку стираем, только когда разобрались:
@@ -1824,35 +1845,44 @@ impl Engine {
     }
 
     async fn clear_proxy(&mut self) {
-        if self.proxy_applied {
-            self.emit(Event::ProxyClear);
-            self.proxy_applied = false;
-            #[cfg(unix)]
-            self.netconf_proxy(None).await;
+        #[cfg(windows)]
+        let marker = self.paths.data.join("user-proxy.json");
+        #[cfg(windows)]
+        let has_marker = marker.exists();
+        #[cfg(not(windows))]
+        let has_marker = false;
+        if self.proxy_applied || has_marker {
+            if self.proxy_applied {
+                self.emit(Event::ProxyClear);
+                self.proxy_applied = false;
+                #[cfg(unix)]
+                self.netconf_proxy(None).await;
+            }
             #[cfg(windows)]
-            if let Some(saved) = self.user_proxy_saved.take() {
-                match userproxy::clear(self.profile.mixed_port, Some(saved.clone())) {
+            {
+                let saved = self.user_proxy_saved.take().or_else(|| {
+                    std::fs::read(&marker).ok().and_then(|b| serde_json::from_slice::<userproxy::Saved>(&b).ok())
+                });
+                match userproxy::clear(self.profile.mixed_port, saved.clone()) {
                     // Пользователь уже вышел (выключение компьютера) — отметка остаётся,
                     // прокси снимем после следующего входа.
                     userproxy::Cleared::NoUser => {
-                        if let Ok(bytes) = serde_json::to_vec(&saved) {
-                            let _ = storage::write_atomic(&self.paths.data.join("user-proxy.json"), &bytes);
+                        if let Some(s) = &saved {
+                            save_user_proxy_marker(&self.paths.data, s);
                         }
                         return;
                     }
                     userproxy::Cleared::Done => tracing::info!("системный прокси пользователя сняла служба"),
                     userproxy::Cleared::NotOurs => {}
                 }
-                let _ = std::fs::remove_file(self.paths.data.join("user-proxy.json"));
+                let _ = std::fs::remove_file(&marker);
             }
         }
     }
 
     async fn stop_core(&mut self) {
         #[cfg(windows)]
-        {
-            self.full_runtime = None;
-        }
+        self.clear_full_runtime().await;
         // macOS: DNS вернуть до остановки ядра — пока ядро живо, запросы к подменному адресу ещё отвечаются.
         #[cfg(unix)]
         self.set_dns_override(false).await;
@@ -2186,37 +2216,49 @@ impl Engine {
     }
 
     #[cfg(windows)]
-    fn ensure_full_kill_switch(&mut self) -> Result<(), ErrorInfo> {
-        let result = full::installed().and_then(|installed| if installed { Ok(()) } else { full::install() });
+    async fn ensure_full_kill_switch(&mut self) -> Result<(), ErrorInfo> {
+        let result = tokio::task::spawn_blocking(|| {
+            full::installed().and_then(|installed| if installed { Ok(()) } else { full::install() })
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
         self.full_kill_switch_active = result.is_ok();
         result.map_err(full_wfp_error)
     }
 
     #[cfg(windows)]
-    fn restore_full_kill_switch(&mut self) {
+    async fn restore_full_kill_switch(&mut self) {
         if self.profile.dev || !self.profile.wfp_allowed {
             return;
         }
         if self.settings.full_kill_switch {
-            if let Err(error) = self.ensure_full_kill_switch() {
+            if let Err(error) = self.ensure_full_kill_switch().await {
                 self.notice(&error.code, Value::Null);
             }
-        } else if matches!(full::present(), Ok(true)) {
-            if let Err(error) = full::clear() {
-                let error = full_wfp_error(error);
-                self.notice(&error.code, Value::Null);
+        } else {
+            let present = tokio::task::spawn_blocking(full::present).await.map_err(anyhow::Error::from).and_then(|r| r);
+            if matches!(present, Ok(true)) {
+                if let Err(error) = tokio::task::spawn_blocking(full::clear).await.map_err(anyhow::Error::from).and_then(|r| r) {
+                    let error = full_wfp_error(error);
+                    self.notice(&error.code, Value::Null);
+                }
             }
         }
     }
 
     #[cfg(windows)]
     async fn watch_full_kill_switch(&mut self) {
-        if matches!(full::installed(), Ok(true)) && self.full_kill_switch_active {
+        let installed = tokio::task::spawn_blocking(full::installed)
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        if matches!(installed, Ok(true)) && self.full_kill_switch_active {
             return;
         }
         let was_active = self.full_kill_switch_active;
         self.stop_core().await;
-        if let Err(error) = self.ensure_full_kill_switch() {
+        if let Err(error) = self.ensure_full_kill_switch().await {
             if was_active {
                 self.set_state(VpnState::Error, Some(error.code.clone()));
                 self.notice(&error.code, Value::Null);
@@ -2229,17 +2271,41 @@ impl Engine {
     }
 
     #[cfg(windows)]
-    fn set_full_runtime(&mut self, peers: &[full::Endpoint], tun: Option<u64>) -> Result<(), ErrorInfo> {
-        if self.full_runtime.is_none() {
-            self.full_runtime = Some(Mutex::new(full::Runtime::open().map_err(full_wfp_error)?));
+    async fn clear_full_runtime(&mut self) {
+        if let Some(rt) = self.full_runtime.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(rt)).await;
         }
-        self.full_runtime.as_mut().and_then(|runtime| runtime.get_mut().ok())
-            .ok_or_else(|| ErrorInfo::new("killswitch.full_unavailable"))?
-            .set(&self.paths.core_exe, peers, tun).map_err(full_wfp_error)
     }
 
     #[cfg(windows)]
-    fn set_full_kill_switch(&mut self, enabled: bool) -> Result<Value, ErrorInfo> {
+    async fn set_full_runtime(&mut self, peers: &[full::Endpoint], tun: Option<u64>) -> Result<(), ErrorInfo> {
+        let runtime = match self.full_runtime.as_ref() {
+            Some(rt) => rt.clone(),
+            None => {
+                let opened = tokio::task::spawn_blocking(full::Runtime::open)
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map_err(full_wfp_error)?;
+                let rt = Arc::new(Mutex::new(opened));
+                self.full_runtime = Some(rt.clone());
+                rt
+            }
+        };
+        let exe = self.paths.core_exe.clone();
+        let peers = peers.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = runtime.lock().map_err(|_| anyhow::anyhow!("mutex poisoned"))?;
+            guard.set(&exe, &peers, tun)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+        .map_err(full_wfp_error)
+    }
+
+    #[cfg(windows)]
+    async fn set_full_kill_switch(&mut self, enabled: bool) -> Result<Value, ErrorInfo> {
         if self.profile.dev || !self.profile.wfp_allowed {
             return Err(ErrorInfo::new("killswitch.full_unavailable"));
         }
@@ -2258,21 +2324,21 @@ impl Engine {
                 self.settings.full_kill_switch = previous;
                 return Err(e);
             }
-            if let Err(e) = self.ensure_full_kill_switch() {
+            if let Err(e) = self.ensure_full_kill_switch().await {
                 self.settings.full_kill_switch = previous;
                 let _ = self.save();
                 self.emit_state();
                 return Err(e);
             }
         } else {
-            self.full_runtime = None;
+            self.clear_full_runtime().await;
             let previous = self.settings.full_kill_switch;
             self.settings.full_kill_switch = false;
             if let Err(e) = self.save() {
                 self.settings.full_kill_switch = previous;
                 return Err(e);
             }
-            if let Err(e) = full::clear() {
+            if let Err(e) = tokio::task::spawn_blocking(full::clear).await.map_err(anyhow::Error::from).and_then(|r| r) {
                 self.settings.full_kill_switch = previous;
                 let _ = self.save();
                 return Err(full_wfp_error(e));
@@ -2309,7 +2375,7 @@ impl Engine {
         self.sync_ks_core().await;
         #[cfg(windows)]
         {
-            self.apply_wfp(&exes);
+            self.apply_wfp(&exes).await;
             let folders = self.ks_folders();
             if let Some(w) = &mut self.ks_watch {
                 w.set(folders);
@@ -2353,14 +2419,20 @@ impl Engine {
     }
 
     #[cfg(windows)]
-    fn apply_wfp(&mut self, exes: &[PathBuf]) {
+    async fn apply_wfp(&mut self, exes: &[PathBuf]) {
         let tun = self.running.as_ref().filter(|r| r.capture == Capture::Tun).and_then(|_| crate::win::interface_luid(TUN_DEVICE));
-        match Wfp::open().and_then(|w| w.apply(exes, tun)) {
-            Ok(r) => {
+        let exes = exes.to_vec();
+        let res = tokio::task::spawn_blocking(move || Wfp::open().and_then(|w| w.apply(&exes, tun))).await;
+        match res {
+            Ok(Ok(r)) => {
                 tracing::info!("Kill Switch: защищено exe {}, снято старых фильтров {}, адаптер {}", r.protected, r.removed, if tun.is_some() { "есть" } else { "нет" });
                 if !r.failed.is_empty() {
                     self.notice("killswitch.partial", json!({ "failed": r.failed.len() }));
                 }
+            }
+            Ok(Err(e)) => {
+                tracing::error!("Kill Switch не применился: {e:#}");
+                self.notice("killswitch.failed", Value::Null);
             }
             Err(e) => {
                 tracing::error!("Kill Switch не применился: {e:#}");
@@ -2881,7 +2953,27 @@ impl Engine {
     }
 
     async fn refresh(&mut self, id: &str) -> Result<Value, ErrorInfo> {
+        #[cfg(windows)]
+        let previous_provider = (self.settings.full_kill_switch
+            && self.settings.active_connection.as_deref() == Some(id)
+            && self.running.is_some())
+        .then(|| std::fs::read(self.paths.provider_file(id)).ok())
+        .flatten();
         self.download(id).await?;
+        #[cfg(windows)]
+        if self.settings.full_kill_switch && self.settings.active_connection.as_deref() == Some(id) && self.running.is_some() {
+            let peers = match self.full_endpoints(id) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(bytes) = previous_provider {
+                        let _ = storage::write_atomic(&self.paths.provider_file(id), &bytes);
+                    }
+                    return Err(e);
+                }
+            };
+            let tun = crate::win::interface_luid(TUN_DEVICE);
+            self.set_full_runtime(&peers, tun).await?;
+        }
         self.last_probe.remove(id);
         if self.settings.active_connection.as_deref() == Some(id) {
             if let Some(api) = self.api() {
@@ -2939,6 +3031,13 @@ impl Engine {
             return Err(ErrorInfo::new("conn.not_found"));
         }
         if self.settings.active_connection.as_deref() != Some(id) {
+            #[cfg(windows)]
+            if self.settings.full_kill_switch {
+                if !self.paths.provider_file(id).exists() {
+                    self.download(id).await?;
+                }
+                self.full_endpoints(id)?;
+            }
             self.settings.active_connection = Some(id.to_string());
             self.save()?;
             if self.running.is_some() {
@@ -3218,6 +3317,34 @@ impl Engine {
     }
 }
 
+#[cfg(windows)]
+fn save_user_proxy_marker(data_dir: &Path, saved: &userproxy::Saved) {
+    if let Ok(bytes) = serde_json::to_vec(saved) {
+        let _ = storage::write_atomic(&data_dir.join("user-proxy.json"), &bytes);
+    }
+}
+
+fn build_ip_plan(
+    capture: Option<Capture>,
+    os: Os,
+    settings: &Settings,
+    vpn_port: Option<u16>,
+    direct_port: Option<u16>,
+    direct_auth: &(String, String),
+) -> Plan {
+    let tun = capture == Some(Capture::Tun);
+    let redir_host_hijack = tun && os == Os::Windows && settings.tun_options.dns_mode == klick_core::TunDnsMode::RedirHost;
+    Plan {
+        vpn_port,
+        direct_port,
+        direct_auth: Some(direct_auth.clone()),
+        tun,
+        all_vpn: settings.routing == Routing::AllVpn,
+        full_kill_switch: settings.full_kill_switch,
+        redir_host_hijack,
+    }
+}
+
 /// Подключение, добавленное по этой же ссылке. Ссылки сравниваются как есть: токен в них точный.
 /// Ключ адреса страницы подписки в секретах (рядом с самой ссылкой, у которой ключ — id подключения).
 fn page_key(id: &str) -> String {
@@ -3261,6 +3388,182 @@ mod tests {
         // Токен другой — это другая подписка.
         assert_eq!(found("https://sub.example.com/s/ONE"), None);
         assert_eq!(found("https://sub.example.com/s/on"), None);
+    }
+
+    fn test_engine(dir: &std::path::Path) -> super::Engine {
+        use super::*;
+        let paths = Paths::new(dir.join("data"), dir.join("resources"));
+        paths.ensure_dirs().unwrap();
+        let profile = Profile::development(false, false);
+        let (tx, _rx) = mpsc::channel(16);
+        let (events, _) = broadcast::channel(16);
+        let (net_change_tx, _) = watch::channel(0_u64);
+        Engine {
+            paths,
+            profile,
+            settings: Settings::default(),
+            secrets: Secrets::default(),
+            catalog: Catalog::default(),
+            vpn: VpnState::Off,
+            since: None,
+            error: None,
+            running: None,
+            generation: 0,
+            guard: None,
+            epoch: Instant::now(),
+            restarts: 0,
+            probing: None,
+            vpn_rx: HashMap::new(),
+            probe_soft: false,
+            no_network: false,
+            net_seq: 0,
+            down_since: None,
+            down_restart_at: None,
+            proxy_applied: false,
+            #[cfg(windows)]
+            user_proxy_saved: None,
+            #[cfg(unix)]
+            ks_core: None,
+            #[cfg(unix)]
+            ks_generation: 0,
+            #[cfg(unix)]
+            ks_failures: 0,
+            #[cfg(unix)]
+            ks_retry_pending: false,
+            #[cfg(unix)]
+            pf_on: None,
+            #[cfg(unix)]
+            dns_overridden: false,
+            server_dns: Vec::new(),
+            servers: HashMap::new(),
+            latency_waiters: Vec::new(),
+            probe_waiters: Vec::new(),
+            last_probe: HashMap::new(),
+            shared_at: HashMap::new(),
+            net_change_tx,
+            failures: Arc::new(Mutex::new(VecDeque::new())),
+            next_maintenance: Instant::now() + Duration::from_secs(60),
+            warned: HashSet::new(),
+            restore_pending: false,
+            update_available: None,
+            next_update_check: Instant::now() + Duration::from_secs(60),
+            updating: false,
+            speed_running: false,
+            update_notice: None,
+            resume_on_logon: false,
+            ks_applied: Vec::new(),
+            connection_journal: VecDeque::new(),
+            disruption_since: None,
+            #[cfg(windows)]
+            full_runtime: None,
+            full_kill_switch_active: false,
+            check_direct_auth: ("u".into(), "p".into()),
+            #[cfg(windows)]
+            no_proxy: HashSet::new(),
+            #[cfg(windows)]
+            drops_since: std::time::SystemTime::now(),
+            #[cfg(windows)]
+            ks_watch: None,
+            ks_rescan_at: None,
+            core_version: None,
+            _netwatch: None,
+            events,
+            tx,
+        }
+    }
+
+    #[test]
+    fn ip_plan_captures_redir_host_full_ks_and_auth() {
+        let mut s = Settings::default();
+        s.routing = Routing::AllVpn;
+        s.full_kill_switch = true;
+        s.tun_options.dns_mode = klick_core::TunDnsMode::RedirHost;
+        let auth = ("user".to_string(), "pass".to_string());
+
+        let tun_plan = super::build_ip_plan(Some(super::Capture::Tun), klick_core::Os::Windows, &s, Some(1001), Some(1002), &auth);
+        assert!(tun_plan.tun);
+        assert!(tun_plan.all_vpn);
+        assert!(tun_plan.full_kill_switch);
+        assert!(tun_plan.redir_host_hijack);
+        assert_eq!(tun_plan.direct_auth.as_ref(), Some(&auth));
+
+        let proxy_plan = super::build_ip_plan(Some(super::Capture::Proxy), klick_core::Os::Windows, &s, Some(1001), Some(1002), &auth);
+        assert!(!proxy_plan.tun);
+        assert!(!proxy_plan.redir_host_hijack);
+    }
+
+    #[test]
+    fn emit_state_redacts_page_url_from_broadcast() {
+        let dir = std::env::temp_dir().join(format!("klick-engine-state-{}", uuid::Uuid::new_v4().simple()));
+        let mut engine = test_engine(&dir);
+        engine.settings.connections.push(Connection {
+            id: "c1".into(),
+            name: "Sub".into(),
+            kind: ConnectionKind::Subscription,
+            info: Some(klick_core::SubInfo { page_url: Some("https://panel.example/secret".into()), ..Default::default() }),
+            updated_at: None,
+            update_interval_hours: None,
+            selected_server: None,
+            probe_share: false,
+        });
+        engine.settings.active_connection = Some("c1".into());
+        let mut rx = engine.events.subscribe();
+        engine.emit_state();
+        let ev = rx.try_recv().unwrap();
+        let super::Event::State { state } = ev else { panic!("expected State event") };
+        assert_eq!(state.connection.unwrap().info.unwrap().page_url, None);
+        assert_eq!(engine.view().connection.unwrap().info.unwrap().page_url.as_deref(), Some("https://panel.example/secret"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn select_connection_validates_full_ks_before_mutation() {
+        let dir = std::env::temp_dir().join(format!("klick-engine-sel-{}", uuid::Uuid::new_v4().simple()));
+        let mut engine = test_engine(&dir);
+        let mk = |id: &str| Connection {
+            id: id.into(),
+            name: id.into(),
+            kind: ConnectionKind::Subscription,
+            info: None,
+            updated_at: None,
+            update_interval_hours: None,
+            selected_server: None,
+            probe_share: false,
+        };
+        engine.settings.connections = vec![mk("good"), mk("domain"), mk("good2")];
+        engine.settings.active_connection = Some("good".into());
+        engine.settings.full_kill_switch = true;
+        std::fs::write(engine.paths.provider_file("good"), r#"{"proxies":[{"name":"n1","type":"vless","server":"203.0.113.1","port":443}]}"#).unwrap();
+        std::fs::write(engine.paths.provider_file("domain"), r#"{"proxies":[{"name":"d1","type":"vless","server":"vpn.example","port":443}]}"#).unwrap();
+        std::fs::write(engine.paths.provider_file("good2"), r#"{"proxies":[{"name":"n2","type":"vless","server":"203.0.113.2","port":443}]}"#).unwrap();
+
+        let err = engine.select_connection("domain").await.unwrap_err();
+        assert_eq!(err.code, "killswitch.full_endpoint");
+        assert_eq!(engine.settings.active_connection.as_deref(), Some("good"));
+
+        assert!(engine.select_connection("good2").await.is_ok());
+        assert_eq!(engine.settings.active_connection.as_deref(), Some("good2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sysproxy_always_writes_marker_and_clears_on_disconnect() {
+        let dir = std::env::temp_dir().join(format!("klick-engine-proxy-{}", uuid::Uuid::new_v4().simple()));
+        let mut engine = test_engine(&dir);
+        engine.settings.mode = klick_core::Mode::SysProxy;
+        let _sub = engine.events.subscribe();
+        assert!(engine.events.receiver_count() > 0);
+        engine.apply_sysproxy().await;
+        let marker = engine.paths.data.join("user-proxy.json");
+        assert!(marker.exists(), "user-proxy.json must be written even when receiver_count > 0");
+        assert!(engine.proxy_applied);
+
+        engine.user_proxy_saved = None;
+        engine.clear_proxy().await;
+        assert!(!engine.proxy_applied);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

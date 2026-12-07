@@ -65,7 +65,6 @@ unsafe impl Sync for PipeSecurity {}
 
 impl PipeSecurity {
     /// Система и администраторы — полный доступ; вошедшие в Windows пользователи — чтение и запись.
-    /// TODO: окно должно проверять, что на том конце канала процесс службы, а не чужой экземпляр.
     pub fn interactive_users() -> Result<Box<Self>> {
         Self::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)")
     }
@@ -244,4 +243,270 @@ fn reg_string(key: &str, value: &str) -> Option<String> {
     }
     let len = (size as usize / 2).saturating_sub(1).min(buf.len());
     Some(String::from_utf16_lossy(&buf[..len])).filter(|s| !s.is_empty())
+}
+
+/// Активный пользовательский сеанс (консольный или RDP), отличный от сеанса служб (0).
+pub(crate) fn active_session() -> Option<u32> {
+    use windows::Win32::System::RemoteDesktop::{
+        WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSActive, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+    };
+    unsafe {
+        let mut list: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count = 0u32;
+        let mut found = None;
+        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut list, &mut count).is_ok() && !list.is_null() {
+            found = std::slice::from_raw_parts(list, count as usize).iter().find(|s| s.State == WTSActive && s.SessionId != 0).map(|s| s.SessionId);
+            WTSFreeMemory(list as *mut c_void);
+        }
+        found.or_else(|| Some(WTSGetActiveConsoleSessionId()).filter(|s| *s != u32::MAX && *s != 0))
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Разрешать чтение секретов по каналу только установленным `klick.exe` / `klick-setup.exe`
+/// из папки установки (доступной на запись только администраторам) и в активном консольном сеансе.
+pub(crate) fn is_trusted_pipe_client(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut pid = 0u32;
+    let ok = unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle() as _), &mut pid) }.is_ok();
+    if !ok || pid == 0 {
+        return false;
+    }
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let proc_handle = OwnedHandle(proc_handle);
+
+    let Some(client_session) = process_session_id(proc_handle.0) else {
+        return false;
+    };
+    if client_session == 0 || active_session() != Some(client_session) {
+        return false;
+    }
+    let Some(client_exe) = process_image_path(proc_handle.0) else {
+        return false;
+    };
+    let Ok(service_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(install_dir) = service_exe.parent() else {
+        return false;
+    };
+    verify_trusted_client_path(&client_exe, install_dir) && is_admin_only_dir(install_dir)
+}
+
+fn process_session_id(proc_handle: HANDLE) -> Option<u32> {
+    use windows::Win32::Security::{GetTokenInformation, TokenSessionId, TOKEN_QUERY};
+    use windows::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).ok()?;
+        let token = OwnedHandle(token);
+        let mut session = 0u32;
+        let mut len = 0u32;
+        GetTokenInformation(token.0, TokenSessionId, Some(&mut session as *mut u32 as *mut c_void), std::mem::size_of::<u32>() as u32, &mut len).ok()?;
+        Some(session)
+    }
+}
+
+fn process_image_path(proc_handle: HANDLE) -> Option<std::path::PathBuf> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()?;
+    }
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+}
+
+/// Проверяет, что исполняемый файл клиента — `klick.exe` или `klick-setup.exe` непосредственно в `install_dir`.
+pub(crate) fn verify_trusted_client_path(client_exe: &std::path::Path, install_dir: &std::path::Path) -> bool {
+    let Ok(dir_meta) = std::fs::symlink_metadata(install_dir) else { return false };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    let Ok(exe_meta) = std::fs::symlink_metadata(client_exe) else { return false };
+    if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
+        return false;
+    }
+    let (Ok(dir_canon), Ok(exe_canon)) = (std::fs::canonicalize(install_dir), std::fs::canonicalize(client_exe)) else {
+        return false;
+    };
+    let Some(parent) = exe_canon.parent() else { return false };
+    if !parent.to_string_lossy().eq_ignore_ascii_case(&dir_canon.to_string_lossy()) {
+        return false;
+    }
+    exe_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("klick.exe") || name.eq_ignore_ascii_case("klick-setup.exe"))
+}
+
+/// Проверяет, что в ACL папки нет прав на запись/изменение у непривилегированных субъектов.
+pub(crate) fn is_admin_only_dir(dir: &std::path::Path) -> bool {
+    use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows::Win32::Security::{
+        GetAce, GetAclInformation, IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID,
+    };
+    // FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES
+    // | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL | GENERIC_WRITE
+    const WRITE_BITS: u32 = 0x500D_0156;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let target = wide(&dir.to_string_lossy());
+    let mut owner = PSID::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(target.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut sd),
+        )
+    };
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = LocalFree(HLOCAL(self.0 .0));
+                }
+            }
+        }
+    }
+    let _guard = SdGuard(sd);
+    if rc.is_err() || owner.is_invalid() || dacl.is_null() {
+        return false;
+    }
+
+    let is_trusted_sid = |sid: PSID| -> bool {
+        if sid.is_invalid() {
+            return false;
+        }
+        unsafe {
+            if IsWellKnownSid(sid, WinLocalSystemSid).as_bool() || IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool() {
+                return true;
+            }
+            // NT SERVICE\TrustedInstaller (владелец и право записи в Program Files).
+            is_sid_str(sid, "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+        }
+    };
+
+    if !is_trusted_sid(owner) {
+        return false;
+    }
+
+    let mut size_info = ACL_SIZE_INFORMATION::default();
+    let info_ok = unsafe {
+        GetAclInformation(
+            dacl,
+            &mut size_info as *mut _ as *mut c_void,
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .is_ok();
+    if !info_ok {
+        return false;
+    }
+
+    for idx in 0..size_info.AceCount {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) }.is_err() || ace_ptr.is_null() {
+            return false;
+        }
+        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+            continue;
+        }
+        if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+            let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+            if (ace.Mask & WRITE_BITS) != 0 {
+                let sid = PSID(std::ptr::addr_of!(ace.SidStart) as *mut c_void);
+                if !is_trusted_sid(sid) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+unsafe fn is_sid_str(sid: windows::Win32::Security::PSID, expected: &str) -> bool {
+    use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows::Win32::Security::EqualSid;
+    let w = wide(expected);
+    let mut target = windows::Win32::Security::PSID::default();
+    if ConvertStringSidToSidW(PCWSTR(w.as_ptr()), &mut target).is_err() {
+        return false;
+    }
+    let eq = EqualSid(sid, target).is_ok();
+    let _ = LocalFree(HLOCAL(target.0));
+    eq
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_client_path_accepts_only_installed_ui_and_setup() {
+        let root = std::env::temp_dir().join(format!("klick-win-trust-{}", std::process::id()));
+        let sub = root.join("sub");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let ui = root.join("klick.exe");
+        let setup = root.join("klick-setup.exe");
+        let cli = root.join("klick-cli.exe");
+        let nested_ui = sub.join("klick.exe");
+        for f in [&ui, &setup, &cli, &nested_ui] {
+            std::fs::write(f, b"mz").unwrap();
+        }
+        assert!(verify_trusted_client_path(&ui, &root));
+        assert!(verify_trusted_client_path(&setup, &root));
+        assert!(!verify_trusted_client_path(&cli, &root));
+        assert!(!verify_trusted_client_path(&nested_ui, &root));
+        assert!(!verify_trusted_client_path(&sub.join("..").join("klick-cli.exe"), &root));
+        assert!(!verify_trusted_client_path(&root.join("missing.exe"), &root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn admin_only_dir_rejects_user_writable_temp_and_accepts_program_files() {
+        let temp = std::env::temp_dir().join(format!("klick-win-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        assert!(!is_admin_only_dir(&temp));
+        if restrict_to_admins(&temp).is_ok() {
+            assert!(is_admin_only_dir(&temp));
+        }
+        let _ = std::fs::remove_dir_all(&temp);
+        if let Some(pf) = std::env::var_os("ProgramFiles").map(std::path::PathBuf::from).filter(|p| p.is_dir()) {
+            assert!(is_admin_only_dir(&pf));
+        }
+    }
 }
