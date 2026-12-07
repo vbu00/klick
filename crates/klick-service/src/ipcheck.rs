@@ -359,7 +359,10 @@ mod tests {
         let body = c.get("http://example.invalid/ip").send().await.unwrap().text().await.unwrap();
         assert_eq!(body, "1.2.3.4");
         let req = server.await.unwrap();
-        assert!(req.to_ascii_lowercase().contains("proxy-authorization: basic dXNlcjpzZWNyZXQ="), "{req}");
+        assert!(
+            req.to_ascii_lowercase().contains("proxy-authorization: basic ") && req.contains("dXNlcjpzZWNyZXQ="),
+            "{req}"
+        );
     }
 
     #[tokio::test]

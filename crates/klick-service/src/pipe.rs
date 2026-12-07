@@ -364,6 +364,8 @@ mod tests {
                 assert!(got_event);
             }
         }
+        w.shutdown().await.unwrap();
+        drop(lines);
         drop(w);
         let _ = h.await;
         task.abort();
@@ -414,6 +416,8 @@ mod tests {
                 assert!(got_event);
             }
         }
+        w.shutdown().await.unwrap();
+        drop(lines);
         drop(w);
         let _ = h.await;
         task.abort();

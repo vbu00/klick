@@ -506,6 +506,12 @@ mod tests {
         let temp = std::env::temp_dir().join(format!("klick-win-acl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp).unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(&temp)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "icacls grant failed: {}", String::from_utf8_lossy(&grant.stderr));
         assert!(!is_admin_only_dir(&temp));
         if restrict_to_admins(&temp).is_ok() {
             assert!(is_admin_only_dir(&temp));
