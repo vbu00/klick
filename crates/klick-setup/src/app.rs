@@ -143,8 +143,8 @@ fn remove_self_later(webview: Option<&Path>) {
         items.push(w.to_path_buf());
     }
     if let Ok(me) = std::env::current_exe() {
-        let in_temp = match (std::fs::canonicalize(&me), win::secure_temp_dir().ok().and_then(|d| std::fs::canonicalize(d).ok())) {
-            (Ok(exe), Some(temp)) => exe.starts_with(temp),
+        let in_temp = match (std::fs::canonicalize(&me), std::fs::canonicalize(win::secure_temp_dir_path())) {
+            (Ok(exe), Ok(temp)) => exe.starts_with(temp),
             _ => false,
         };
         if in_temp && me.file_name().is_some_and(|n| n.to_string_lossy().starts_with("klick-setup-")) {

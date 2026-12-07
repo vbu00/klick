@@ -1002,15 +1002,26 @@ pub fn ensure_admin_only_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Защищённая временная папка установщика (`ProgramData\klick\setup-tmp`): писать могут только
-/// `SYSTEM` и администраторы, что исключает подмену файлов через пользовательский `%TEMP%`.
+/// Путь к защищённой временной папке установщика (`%SystemRoot%\Temp\klick-setup`) без создания на диске.
+pub fn secure_temp_dir_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("Temp").join("klick-setup")
+}
+
+/// Защищённая временная папка установщика (`%SystemRoot%\Temp\klick-setup`): писать могут только
+/// `SYSTEM` и администраторы, что исключает подмену файлов через пользовательский `%TEMP%`
+/// и не пересоздаёт `ProgramData\klick` при удалении с `--wipe`.
 pub fn secure_temp_dir() -> Result<PathBuf, String> {
-    let base = crate::plan::data_dir();
-    if path_has_reparse_point(&base) {
-        return Err(format!("{} содержит точку повторного анализа", base.display()));
+    let tmp = secure_temp_dir_path();
+    if let Some(parent) = tmp.parent() {
+        if path_has_reparse_point(parent) {
+            return Err(format!("{} содержит точку повторного анализа", parent.display()));
+        }
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    ensure_admin_only_dir(&base)?;
-    let tmp = base.join("setup-tmp");
     if path_has_reparse_point(&tmp) {
         return Err(format!("{} содержит точку повторного анализа", tmp.display()));
     }
