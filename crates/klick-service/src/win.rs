@@ -272,8 +272,9 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Разрешать чтение секретов по каналу только установленным `klick.exe` / `klick-setup.exe`
-/// из папки установки (доступной на запись только администраторам) и в активном консольном сеансе.
+/// Разрешать чтение секретов по каналу процессам `SYSTEM` и повышенным администраторам,
+/// а в пользовательском сеансе — только установленным `klick.exe` / `klick-setup.exe`
+/// из папки установки (доступной на запись только администраторам) в активном сеансе.
 pub(crate) fn is_trusted_pipe_client(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
@@ -288,6 +289,10 @@ pub(crate) fn is_trusted_pipe_client(pipe: &tokio::net::windows::named_pipe::Nam
         return false;
     };
     let proc_handle = OwnedHandle(proc_handle);
+
+    if is_elevated_admin_or_system(proc_handle.0) {
+        return true;
+    }
 
     let Some(client_session) = process_session_id(proc_handle.0) else {
         return false;
@@ -305,6 +310,76 @@ pub(crate) fn is_trusted_pipe_client(pipe: &tokio::net::windows::named_pipe::Nam
         return false;
     };
     verify_trusted_client_path(&client_exe, install_dir) && is_admin_only_dir(install_dir)
+}
+
+fn query_token_buf(token: HANDLE, class: windows::Win32::Security::TOKEN_INFORMATION_CLASS) -> Option<(Vec<u64>, usize)> {
+    use windows::Win32::Security::GetTokenInformation;
+    let mut len = 0u32;
+    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut len) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    let mut out_len = 0u32;
+    unsafe { GetTokenInformation(token, class, Some(buf.as_mut_ptr() as *mut c_void), len, &mut out_len) }.ok()?;
+    Some((buf, out_len as usize))
+}
+
+fn is_elevated_admin_or_system(proc_handle: HANDLE) -> bool {
+    use windows::Win32::Security::{
+        GetTokenInformation, IsWellKnownSid, TokenElevation, TokenGroups, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let token = OwnedHandle(token);
+
+        if let Some((buf, len)) = query_token_buf(token.0, TokenUser) {
+            if len >= std::mem::size_of::<TOKEN_USER>() {
+                let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+                if !tu.User.Sid.is_invalid() && IsWellKnownSid(tu.User.Sid, WinLocalSystemSid).as_bool() {
+                    return true;
+                }
+            }
+        }
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        if GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_err()
+            || elevation.TokenIsElevated == 0
+        {
+            return false;
+        }
+
+        let Some((buf, len)) = query_token_buf(token.0, TokenGroups) else {
+            return false;
+        };
+        if len < std::mem::size_of::<TOKEN_GROUPS>() {
+            return false;
+        }
+        let tg = &*(buf.as_ptr() as *const TOKEN_GROUPS);
+        let groups = std::slice::from_raw_parts(tg.Groups.as_ptr(), tg.GroupCount as usize);
+        groups.iter().any(|g| {
+            (g.Attributes & SE_GROUP_ENABLED) != 0
+                && (g.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+                && !g.Sid.is_invalid()
+                && IsWellKnownSid(g.Sid, WinBuiltinAdministratorsSid).as_bool()
+        })
+    }
 }
 
 fn process_session_id(proc_handle: HANDLE) -> Option<u32> {
@@ -520,5 +595,11 @@ mod tests {
         if let Some(pf) = std::env::var_os("ProgramFiles").map(std::path::PathBuf::from).filter(|p| p.is_dir()) {
             assert!(is_admin_only_dir(&pf));
         }
+    }
+
+    #[test]
+    fn elevated_process_is_recognized_as_trusted_admin_or_system() {
+        let me = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+        assert_eq!(is_elevated(), is_elevated_admin_or_system(me));
     }
 }
