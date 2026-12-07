@@ -16,8 +16,20 @@ pub struct Plan {
     pub vpn_port: Option<u16>,
     /// Служебный вход «напрямую».
     pub direct_port: Option<u16>,
+    /// Учётные данные служебного входа «напрямую».
+    pub direct_auth: Option<(String, String)>,
     pub tun: bool,
     pub all_vpn: bool,
+    /// Включён Full Kill Switch: прямой выход заблокирован.
+    pub full_kill_switch: bool,
+    /// Режим TUN DNS = RedirHost с перехватом DNS (`dns-hijack`).
+    pub redir_host_hijack: bool,
+}
+
+static DEFAULT_DIRECT_AUTH: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+pub(super) fn set_default_direct_auth(auth: (String, String)) {
+    let _ = DEFAULT_DIRECT_AUTH.set(auth);
 }
 
 const IP_V4: &str = "https://api.ipify.org";
@@ -27,12 +39,23 @@ const PROXYCHECK: &str = "https://proxycheck.io/v2/";
 const DOH_JSON: &str = "https://cloudflare-dns.com/dns-query";
 
 pub(super) fn client(port: Option<u16>) -> Option<reqwest::Client> {
+    client_with_auth(port, port.and_then(|_| DEFAULT_DIRECT_AUTH.get()))
+}
+
+pub(super) fn client_with_auth(port: Option<u16>, auth: Option<&(String, String)>) -> Option<reqwest::Client> {
     let b = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .connect_timeout(Duration::from_secs(6))
         .user_agent("klick");
     let b = match port {
-        Some(p) => b.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{p}")).ok()?),
+        Some(p) => {
+            let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{p}")).ok()?;
+            let proxy = match auth {
+                Some((user, pass)) if !user.is_empty() && !pass.is_empty() => proxy.basic_auth(user, pass),
+                _ => proxy,
+            };
+            b.proxy(proxy)
+        }
         None => b.no_proxy(),
     };
     b.build().ok()
@@ -40,28 +63,55 @@ pub(super) fn client(port: Option<u16>) -> Option<reqwest::Client> {
 
 pub async fn run(plan: Plan) -> IpReport {
     let direct_port = if plan.vpn_port.is_some() { plan.direct_port } else { None };
+    let direct_auth = if direct_port.is_some() { plan.direct_auth.as_ref() } else { None };
     let vpn = async {
         match plan.vpn_port {
-            Some(p) => Some(column(Some(p)).await),
+            Some(p) => Some(column_with_auth(Some(p), None).await),
             None => None,
         }
     };
-    let (via_vpn, direct, dns_protected) = tokio::join!(vpn, column(direct_port), dns_check(plan.tun));
-    let ipv6_leak = if plan.tun && plan.all_vpn && plan.vpn_port.is_some() {
-        let system_v6 = match client(None) {
+    let direct_fut = async {
+        if plan.full_kill_switch && plan.vpn_port.is_some() {
+            IpColumn { error: Some("ip.unreachable".into()), ..Default::default() }
+        } else {
+            column_with_auth(direct_port, direct_auth).await
+        }
+    };
+    let (via_vpn, direct, dns_protected) = tokio::join!(vpn, direct_fut, dns_check(plan.tun, plan.redir_host_hijack));
+    let ipv6_leak = if can_check_ipv6_leak(&plan, &direct) {
+        let system_v6 = match client_with_auth(None, None) {
             Some(c) => text(&c, IP_V6, 5).await,
             None => None,
         };
-        Some(system_v6.is_some() && system_v6 == direct.ipv6)
+        assess_ipv6_leak(&plan, &direct, system_v6.as_deref())
     } else {
         None
     };
     IpReport { via_vpn, direct, ipv6_leak, dns_protected, checked_at: crate::engine::unix_now() }
 }
 
+fn can_check_ipv6_leak(plan: &Plan, direct: &IpColumn) -> bool {
+    plan.tun
+        && plan.all_vpn
+        && plan.vpn_port.is_some()
+        && !plan.full_kill_switch
+        && (direct.ipv4.is_some() || direct.ipv6.is_some())
+}
+
+fn assess_ipv6_leak(plan: &Plan, direct: &IpColumn, system_v6: Option<&str>) -> Option<bool> {
+    if !can_check_ipv6_leak(plan, direct) {
+        return None;
+    }
+    Some(system_v6.is_some() && direct.ipv6.as_deref() == system_v6)
+}
+
 pub(super) async fn column(port: Option<u16>) -> IpColumn {
+    column_with_auth(port, port.and_then(|_| DEFAULT_DIRECT_AUTH.get())).await
+}
+
+pub(super) async fn column_with_auth(port: Option<u16>, auth: Option<&(String, String)>) -> IpColumn {
     let mut col = IpColumn::default();
-    let Some(c) = client(port) else {
+    let Some(c) = client_with_auth(port, auth) else {
         col.error = Some("ip.client".into());
         return col;
     };
@@ -140,13 +190,21 @@ async fn reverse(c: &reqwest::Client, ip: &str) -> Option<String> {
     v["Answer"].as_array()?.iter().find_map(|a| a["data"].as_str()).map(|d| d.trim_end_matches('.').to_string())
 }
 
-/// В режиме VPN (TUN) DNS-запросы программ перехватывает ядро и отвечает подменными адресами 198.18.x.x.
-async fn dns_check(tun: bool) -> Option<bool> {
+fn is_fake_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xFE) == 18)
+}
+
+/// В режиме VPN (TUN) DNS-запросы программ перехватывает ядро: в FakeIP — подменными адресами 198.18.x.x,
+/// в RedirHost с `dns-hijack` — перехватом 53-го порта в TUN.
+async fn dns_check(tun: bool, redir_host_hijack: bool) -> Option<bool> {
     if !tun {
         return None;
     }
+    if redir_host_hijack {
+        return Some(true);
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host("www.gstatic.com:443").await.ok()?.collect();
-    Some(addrs.iter().any(|a| matches!(a.ip(), IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xFE) == 18)))
+    Some(addrs.iter().any(|a| is_fake_ip(a.ip())))
 }
 
 /// Соединения из API ядра — в понятный окну вид.
@@ -282,5 +340,55 @@ mod tests {
         assert_eq!(d["a"], 4096);
         assert_eq!(d["d"], 0);
         assert!(vpn_downloads(&json!({ "connections": null })).is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_client_sends_proxy_basic_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n1.2.3.4").await;
+            req
+        });
+        let c = client_with_auth(Some(port), Some(&("user".to_string(), "secret".to_string()))).unwrap();
+        let body = c.get("http://example.invalid/ip").send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "1.2.3.4");
+        let req = server.await.unwrap();
+        assert!(req.to_ascii_lowercase().contains("proxy-authorization: basic dXNlcjpzZWNyZXQ="), "{req}");
+    }
+
+    #[tokio::test]
+    async fn dns_and_ipv6_leak_edge_cases() {
+        assert_eq!(dns_check(false, true).await, None);
+        assert_eq!(dns_check(true, true).await, Some(true));
+        assert!(is_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_fake_ip("198.19.255.254".parse().unwrap()));
+        assert!(!is_fake_ip("198.20.0.1".parse().unwrap()));
+
+        let base = Plan {
+            vpn_port: Some(10001),
+            direct_port: Some(10002),
+            direct_auth: None,
+            tun: true,
+            all_vpn: true,
+            full_kill_switch: false,
+            redir_host_hijack: false,
+        };
+        let reachable_v4_only = IpColumn { ipv4: Some("1.2.3.4".into()), ..Default::default() };
+        let reachable_v6 = IpColumn { ipv4: Some("1.2.3.4".into()), ipv6: Some("2001:db8::1".into()), ..Default::default() };
+        let unreachable = IpColumn { error: Some("ip.unreachable".into()), ..Default::default() };
+
+        assert_eq!(assess_ipv6_leak(&base, &unreachable, Some("2001:db8::1")), None);
+        assert_eq!(assess_ipv6_leak(&base, &reachable_v4_only, None), Some(false));
+        assert_eq!(assess_ipv6_leak(&base, &reachable_v6, Some("2001:db8::1")), Some(true));
+        assert_eq!(assess_ipv6_leak(&base, &reachable_v6, Some("2001:db8::2")), Some(false));
+
+        let full_ks = Plan { full_kill_switch: true, ..base.clone() };
+        assert_eq!(assess_ipv6_leak(&full_ks, &reachable_v6, Some("2001:db8::1")), None);
     }
 }

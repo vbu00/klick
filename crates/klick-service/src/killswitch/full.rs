@@ -15,32 +15,371 @@ const TCP: u8 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Endpoint {
-    address: IpAddr,
-    port: u16,
-    protocol: u8,
+    pub(crate) address: IpAddr,
+    pub(crate) port_start: u16,
+    pub(crate) port_end: u16,
+    pub(crate) protocol: u8,
+}
+
+#[derive(Default)]
+struct RawProxy {
+    kind: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    ports: Option<String>,
+    udp: Option<bool>,
 }
 
 /// Positively identify candidate endpoints. Unsupported endpoints cannot get
 /// direct egress, including when a subscription changes behind a running core.
 pub(crate) fn endpoints(body: &str) -> Vec<Endpoint> {
-    let mut result: Vec<_> = klick_core::sub::server_addrs(body)
-        .into_iter()
-        .filter_map(|server| {
-            let address: IpAddr = server.host.trim_matches(['[', ']']).parse().ok()?;
-            if address.is_loopback() || address.is_unspecified() || address.is_multicast() || matches!(server.port, 53 | 853) {
-                return None;
+    use klick_core::sub::{detect_source, inspect_content, Content, SourceKind};
+    let mut out = Vec::new();
+    match inspect_content(body) {
+        Content::ClashYaml => {
+            let t = body.trim_start_matches('\u{feff}').trim_start();
+            if t.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+                    if let Some(list) = v.get("proxies").and_then(|p| p.as_array()) {
+                        for p in list {
+                            push_value_proxy(p, &mut out);
+                        }
+                    }
+                }
+            } else {
+                for p in yaml_proxies(t) {
+                    push_raw_proxy(&p, &mut out);
+                }
             }
-            let protocol = match server.kind.as_str() {
-                "wireguard" | "hysteria" | "hysteria2" | "tuic" => UDP,
-                "socks5" | "http" | "vless" | "vmess" | "trojan" | "ss" | "ssr" | "anytls" => TCP,
-                _ => return None,
-            };
-            Some(Endpoint { address, port: server.port, protocol })
-        })
-        .collect();
+        }
+        Content::Converted(format, _) => {
+            for p in klick_core::convert::proxies(body, format) {
+                push_value_proxy(&p, &mut out);
+            }
+        }
+        Content::Links(_) => collect_links(body, &mut out),
+        Content::Base64Links(_) => {
+            if let Some(decoded) = decode_base64_links(body) {
+                collect_links(&decoded, &mut out);
+            }
+        }
+        Content::Html | Content::Unknown => {}
+    }
+    fn collect_links(text: &str, out: &mut Vec<Endpoint>) {
+        for line in text.lines().map(str::trim) {
+            if detect_source(line) != Some(SourceKind::Link) {
+                continue;
+            }
+            if is_hysteria_link(line) {
+                if let Some(v) = klick_core::convert::hysteria_link(line) {
+                    push_value_proxy(&v, out);
+                    continue;
+                }
+            }
+            for server in klick_core::sub::server_addrs(line) {
+                let raw = RawProxy {
+                    kind: Some(server.kind),
+                    host: Some(server.host),
+                    port: Some(server.port),
+                    ports: None,
+                    udp: None,
+                };
+                push_raw_proxy(&raw, out);
+            }
+        }
+    }
+    coalesce_endpoints(out)
+}
+
+fn coalesce_endpoints(mut result: Vec<Endpoint>) -> Vec<Endpoint> {
     result.sort_unstable();
     result.dedup();
-    result
+    let mut merged: Vec<Endpoint> = Vec::with_capacity(result.len());
+    for ep in result {
+        if let Some(last) = merged.last_mut() {
+            if last.address == ep.address && last.protocol == ep.protocol && ep.port_start <= last.port_end.saturating_add(1) {
+                last.port_end = last.port_end.max(ep.port_end);
+                continue;
+            }
+        }
+        merged.push(ep);
+    }
+    merged
+}
+
+fn decode_base64_links(body: &str) -> Option<String> {
+    use base64::Engine as _;
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(compact.trim_end_matches('=').as_bytes()))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(compact.trim_end_matches('=').as_bytes()))
+        .ok()?;
+    String::from_utf8(decoded).ok()
+}
+
+fn is_hysteria_link(line: &str) -> bool {
+    line.split_once("://").is_some_and(|(s, _)| ["hysteria", "hysteria2", "hy2"].iter().any(|h| s.eq_ignore_ascii_case(h)))
+}
+
+fn normalize_kind(kind: &str) -> String {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "hy2" | "hy2+realm" | "hysteria2+realm" => "hysteria2".into(),
+        "wg" => "wireguard".into(),
+        other => other.to_string(),
+    }
+}
+
+fn push_value_proxy(v: &serde_json::Value, out: &mut Vec<Endpoint>) {
+    let str_field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let port = v.get("port").and_then(|p| {
+        p.as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .or_else(|| p.as_str()?.trim().parse().ok())
+    });
+    let ports = v.get("ports").and_then(|p| match p {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string).or_else(|| x.as_u64().map(|n| n.to_string())))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(","))
+        }
+        _ => None,
+    });
+    let udp = v.get("udp").and_then(|x| x.as_bool());
+    let raw = RawProxy { kind: str_field("type"), host: str_field("server"), port, ports, udp };
+    push_raw_proxy(&raw, out);
+}
+
+fn push_raw_proxy(raw: &RawProxy, out: &mut Vec<Endpoint>) {
+    let Some(host) = raw.host.as_deref() else { return };
+    let Ok(address) = host.trim().trim_matches(['[', ']']).parse::<IpAddr>() else { return };
+    if address.is_loopback() || address.is_unspecified() || address.is_multicast() {
+        return;
+    }
+    let Some(kind) = raw.kind.as_deref().map(normalize_kind) else { return };
+    let port = raw.port.filter(|p| *p > 1);
+    match kind.as_str() {
+        "wireguard" | "tuic" => {
+            if let Some(p) = port {
+                add_port_range(out, address, p, p, UDP);
+            }
+        }
+        "hysteria" | "hysteria2" => {
+            if let Some(p) = port {
+                add_port_range(out, address, p, p, UDP);
+            }
+            if let Some(spec) = raw.ports.as_deref() {
+                for (low, high) in parse_port_ranges(spec) {
+                    add_port_range(out, address, low, high, UDP);
+                }
+            }
+        }
+        "ss" => {
+            if let Some(p) = port {
+                add_port_range(out, address, p, p, TCP);
+                if raw.udp != Some(false) {
+                    add_port_range(out, address, p, p, UDP);
+                }
+            }
+        }
+        "socks5" | "http" | "vless" | "vmess" | "trojan" | "ssr" | "anytls" => {
+            if let Some(p) = port {
+                add_port_range(out, address, p, p, TCP);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_port_ranges(spec: &str) -> Vec<(u16, u16)> {
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let normalized = part.replace(':', "-");
+        let parsed = match normalized.split_once('-') {
+            Some((a, b)) => match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                (Ok(low), Ok(high)) if low <= high => Some((low, high)),
+                _ => None,
+            },
+            None => normalized.parse::<u16>().ok().map(|p| (p, p)),
+        };
+        if let Some((low, high)) = parsed {
+            if high > 1 {
+                ranges.push((low.max(2), high));
+            }
+        }
+    }
+    ranges
+}
+
+fn add_port_range(out: &mut Vec<Endpoint>, address: IpAddr, low: u16, high: u16, protocol: u8) {
+    let mut cur = low.max(2);
+    if cur > high {
+        return;
+    }
+    for blocked in [53u16, 853u16] {
+        if cur <= blocked && blocked <= high {
+            if cur < blocked {
+                out.push(Endpoint { address, port_start: cur, port_end: blocked - 1, protocol });
+            }
+            if blocked == u16::MAX {
+                return;
+            }
+            cur = blocked + 1;
+        }
+    }
+    if cur <= high {
+        out.push(Endpoint { address, port_start: cur, port_end: high, protocol });
+    }
+}
+
+fn yaml_proxies(body: &str) -> Vec<RawProxy> {
+    let mut lines = body.lines();
+    let Some(head) = lines.by_ref().find(|l| l.starts_with("proxies:")) else { return Vec::new() };
+    let rest = head["proxies:".len()..].trim();
+    if rest == "[]" || (!rest.is_empty() && !rest.starts_with('#')) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let (mut dash, mut keys) = (None::<usize>, 0usize);
+    let set_kv = |p: &mut RawProxy, k: &str, v: String| match k {
+        "type" => p.kind = Some(v),
+        "server" => p.host = Some(v),
+        "port" => p.port = v.trim().parse().ok(),
+        "ports" => p.ports = (!v.is_empty()).then_some(v),
+        "udp" => {
+            if v.eq_ignore_ascii_case("true") {
+                p.udp = Some(true);
+            } else if v.eq_ignore_ascii_case("false") {
+                p.udp = Some(false);
+            }
+        }
+        _ => {}
+    };
+    for l in lines {
+        let t = l.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = l.len() - t.len();
+        let is_item = t.starts_with("- ");
+        if indent == 0 && !is_item && t != "-" {
+            break;
+        }
+        if is_item && dash.map_or(true, |d| indent <= d) {
+            dash = Some(indent);
+            let item = t[2..].trim_start();
+            keys = indent + (t.len() - item.len());
+            let mut p = RawProxy::default();
+            if item.starts_with('{') {
+                for part in split_top(flow_inner(item)) {
+                    if let Some((k, v)) = part.split_once(':') {
+                        set_kv(&mut p, &unquote_yaml(k), unquote_yaml(v));
+                    }
+                }
+            } else if let Some((k, v)) = item.split_once(':') {
+                set_kv(&mut p, k.trim(), unquote_yaml(v));
+            }
+            out.push(p);
+        } else if !is_item && indent == keys {
+            if let (Some(p), Some((k, v))) = (out.last_mut(), t.split_once(':')) {
+                set_kv(p, k.trim(), unquote_yaml(v));
+            }
+        }
+    }
+    out
+}
+
+fn flow_inner(item: &str) -> &str {
+    let s = item.trim();
+    let Some(rest) = s.strip_prefix('{') else { return s };
+    let (mut depth, mut quote, mut escaped) = (1i32, None::<char>, false);
+    for (i, c) in rest.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && q == '"' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    rest
+}
+
+fn split_top(s: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut quote, mut escaped, mut start) = (Vec::new(), 0i32, None::<char>, false, 0usize);
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && q == '"' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn unquote_yaml(s: &str) -> String {
+    let s = s.trim();
+    match s.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let mut out = String::new();
+            let mut chars = s[1..].chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' if q == '"' => {
+                        if let Some(other) = chars.next() {
+                            out.push(other);
+                        }
+                    }
+                    '\'' if q == '\'' && chars.peek() == Some(&'\'') => {
+                        chars.next();
+                        out.push('\'');
+                    }
+                    c if c == q => break,
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+        _ => s.split(" #").next().unwrap_or("").trim().to_string(),
+    }
 }
 
 fn transaction<T>(wfp: &Wfp, operation: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -298,11 +637,26 @@ impl Runtime {
                                 condition_v6(&mut v6)
                             }
                         };
+                        let mut range = FWP_RANGE0::default();
+                        let port_condition = if endpoint.port_start == endpoint.port_end {
+                            short(FWPM_CONDITION_IP_REMOTE_PORT, endpoint.port_start)
+                        } else {
+                            range.valueLow = FWP_VALUE0 { r#type: FWP_UINT16, Anonymous: FWP_VALUE0_0 { uint16: endpoint.port_start } };
+                            range.valueHigh = FWP_VALUE0 { r#type: FWP_UINT16, Anonymous: FWP_VALUE0_0 { uint16: endpoint.port_end } };
+                            FWPM_FILTER_CONDITION0 {
+                                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                                matchType: FWP_MATCH_RANGE,
+                                conditionValue: FWP_CONDITION_VALUE0 {
+                                    r#type: FWP_RANGE_TYPE,
+                                    Anonymous: FWP_CONDITION_VALUE0_0 { rangeValue: &mut range },
+                                },
+                            }
+                        };
                         ids.push(filter(
                             &self.wfp,
                             layer,
                             "Klick: VPN endpoint",
-                            &mut [condition_app(app), user, address, protocol(endpoint.protocol), short(FWPM_CONDITION_IP_REMOTE_PORT, endpoint.port)],
+                            &mut [condition_app(app), user, address, protocol(endpoint.protocol), port_condition],
                             FWP_ACTION_PERMIT,
                             None,
                         )?);
@@ -328,8 +682,42 @@ mod tests {
             {"name":"local","type":"vless","server":"127.0.0.1","port":443}
         ]}"#;
         assert_eq!(endpoints(body), vec![
-            Endpoint { address: "192.168.244.1".parse().unwrap(), port: 18080, protocol: TCP },
-            Endpoint { address: "2001:db8::1".parse().unwrap(), port: 51820, protocol: UDP },
+            Endpoint { address: "192.168.244.1".parse().unwrap(), port_start: 18080, port_end: 18080, protocol: TCP },
+            Endpoint { address: "2001:db8::1".parse().unwrap(), port_start: 51820, port_end: 51820, protocol: UDP },
+        ]);
+    }
+
+    #[test]
+    fn pins_hysteria2_port_ranges_and_shadowsocks_udp() {
+        let json_body = r#"{"proxies":[
+            {"name":"hy2","type":"hysteria2","server":"203.0.113.10","port":443,"ports":"443,20000-30000"},
+            {"name":"ss-udp","type":"ss","server":"203.0.113.20","port":8388,"udp":true},
+            {"name":"ss-tcp-only","type":"ss","server":"203.0.113.21","port":8388,"udp":false}
+        ]}"#;
+        assert_eq!(endpoints(json_body), vec![
+            Endpoint { address: "203.0.113.10".parse().unwrap(), port_start: 443, port_end: 443, protocol: UDP },
+            Endpoint { address: "203.0.113.10".parse().unwrap(), port_start: 20000, port_end: 30000, protocol: UDP },
+            Endpoint { address: "203.0.113.20".parse().unwrap(), port_start: 8388, port_end: 8388, protocol: TCP },
+            Endpoint { address: "203.0.113.20".parse().unwrap(), port_start: 8388, port_end: 8388, protocol: UDP },
+            Endpoint { address: "203.0.113.21".parse().unwrap(), port_start: 8388, port_end: 8388, protocol: TCP },
+        ]);
+
+        let yaml_body = "proxies:\n  - name: hy\n    type: hysteria2\n    server: 203.0.113.30\n    port: 443\n    ports: \"50-60,30000-30100\"\n  - {name: \"ss#1\", type: ss, server: 203.0.113.31, port: 9000, udp: true} # trailing comment\n";
+        assert_eq!(endpoints(yaml_body), vec![
+            Endpoint { address: "203.0.113.30".parse().unwrap(), port_start: 50, port_end: 52, protocol: UDP },
+            Endpoint { address: "203.0.113.30".parse().unwrap(), port_start: 54, port_end: 60, protocol: UDP },
+            Endpoint { address: "203.0.113.30".parse().unwrap(), port_start: 443, port_end: 443, protocol: UDP },
+            Endpoint { address: "203.0.113.30".parse().unwrap(), port_start: 30000, port_end: 30100, protocol: UDP },
+            Endpoint { address: "203.0.113.31".parse().unwrap(), port_start: 9000, port_end: 9000, protocol: TCP },
+            Endpoint { address: "203.0.113.31".parse().unwrap(), port_start: 9000, port_end: 9000, protocol: UDP },
+        ]);
+
+        let links = "hy2://pw@203.0.113.40:443,20000-20010/?sni=example.com#h\nss://YWVzLTEyOC1nY206cHc@203.0.113.41:8388#s\n";
+        assert_eq!(endpoints(links), vec![
+            Endpoint { address: "203.0.113.40".parse().unwrap(), port_start: 443, port_end: 443, protocol: UDP },
+            Endpoint { address: "203.0.113.40".parse().unwrap(), port_start: 20000, port_end: 20010, protocol: UDP },
+            Endpoint { address: "203.0.113.41".parse().unwrap(), port_start: 8388, port_end: 8388, protocol: TCP },
+            Endpoint { address: "203.0.113.41".parse().unwrap(), port_start: 8388, port_end: 8388, protocol: UDP },
         ]);
     }
 }
