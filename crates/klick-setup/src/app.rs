@@ -157,8 +157,38 @@ fn remove_self_later(webview: Option<&Path>) {
     // Этот процесс и WebView2 ещё держат файлы — пробовать, пока не отпустят (до минуты).
     let list = items.iter().map(|p| win::ps_quote(&p.to_string_lossy())).collect::<Vec<_>>().join(", ");
     win::spawn_powershell(&format!(
-        "$items = @({list}); for ($i = 0; $i -lt 120; $i++) {{ $left = 0; foreach ($p in $items) {{ if (Test-Path -LiteralPath $p) {{ try {{ Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop }} catch {{ $left++ }} }} }}; if ($left -eq 0) {{ break }}; Start-Sleep -Milliseconds 500 }}"
+        "$items = @({list}); for ($i = 0; $i -lt 120; $i++) {{ $left = 0; foreach ($p in $items) {{ if (Test-Path -LiteralPath $p) {{ try {{ $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop; if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop }} }} catch {{ $left++ }} }} }}; if ($left -eq 0) {{ break }}; Start-Sleep -Milliseconds 500 }}"
     ));
+}
+
+/// Уникальная временная папка для профиля WebView2 в `%TEMP%` с проверкой на reparse points:
+/// песочница WebView2 не может создавать каталог данных внутри admin-only `C:\Windows\Temp\klick-setup`.
+fn create_webview_data_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    if win::path_has_reparse_point(&base) {
+        return Err(format!("{} содержит точку повторного анализа", base.display()));
+    }
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32..16 {
+        let dir = base.join(format!("klick-setup-webview-{pid}-{nanos:x}-{attempt}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                if win::path_has_reparse_point(&dir) {
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err(format!("{} является точкой повторного анализа", dir.display()));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err("не удалось создать уникальную временную папку WebView2".into())
 }
 
 /// Тихий режим из консоли: окна у установщика нет, печатаем в консоль того, кто запустил.
@@ -335,16 +365,16 @@ fn window(args: &Args) -> i32 {
     } else {
         "install"
     };
-    // Данные WebView2 — в защищённой временной папке: установщик не оставляет следов в профиле
-    // и не доверяет пользовательскому %TEMP%.
-    let tmp_dir = match win::secure_temp_dir() {
+    // Данные WebView2 — в пользовательском %TEMP% с уникальным именем и проверкой reparse points:
+    // песочница WebView2 должна иметь права записи в собственный профиль, а исполняемые файлы
+    // по-прежнему изолированы в admin-only C:\Windows\Temp\klick-setup.
+    let webview = match create_webview_data_dir() {
         Ok(d) => d,
         Err(e) => {
-            webview2::tell(&format!("Не удалось подготовить защищённую временную папку: {e}"));
+            webview2::tell(&format!("Не удалось подготовить временную папку окна установщика: {e}"));
             return 1;
         }
     };
-    let webview = tmp_dir.join(format!("klick-setup-webview-{}", std::process::id()));
     let data = webview.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
