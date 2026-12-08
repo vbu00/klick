@@ -31,7 +31,7 @@ const DNS_FOREIGN: [&str; 2] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dn
 
 /// Поправки к серверам из любого источника (подписка Clash, ссылки, файлы) — ядро применяет их к каждому
 /// серверу провайдера, только если сервер не задал своё значение.
-const SERVER_FIXES: [&str; 5] = [
+const SERVER_FIXES: [&str; 7] = [
     // Hysteria2: одно рукопожатие на все соединения. Без срока каждое новое соединение после сна или смены
     // сети ждёт рукопожатия первого под замком, и страница открывается по очереди, по нескольку секунд.
     r#"(select(.type == "hysteria2" and .handshake-timeout == null) | .handshake-timeout) = 10"#,
@@ -43,6 +43,11 @@ const SERVER_FIXES: [&str; 5] = [
     // российским DNS напрямую (утечка, а заблокированный сайт может получить негодный адрес).
     r#"(select(.type == "wireguard" and .dns == null) | .dns) = ["1.1.1.1", "8.8.8.8"]"#,
     r#"(select(.type == "wireguard" and .remote-dns-resolve == null) | .remote-dns-resolve) = true"#,
+    // Подписки Clash YAML часто не указывают `udp: true` — в mihomo тогда UDP выключен и WebRTC/STUN режется.
+    // Явно заданное `udp: false` не трогаем.
+    r#"(select((.type == "vless" or .type == "vmess" or .type == "trojan" or .type == "ss" or .type == "anytls" or .type == "socks5") and .udp == null) | .udp) = true"#,
+    // VLESS: XUDP (как в Xray/Happ) для стабильной работы UDP/WebRTC через туннель.
+    r#"(select(.type == "vless" and .packet-encoding == null) | .packet-encoding) = "xudp""#,
 ];
 
 /// Как трафик попадает в ядро.
@@ -1428,5 +1433,30 @@ mod tests {
             assert!(!listeners.iter().any(|x| x["name"] == "klick-check-direct" || x["proxy"] == "DIRECT"));
             assert!(listeners.iter().any(|x| x["name"] == "klick-check-vpn" && x["proxy"] == VPN_GROUP));
         }
+    }
+
+    #[test]
+    fn provider_override_defaults_udp_and_vless_xudp() {
+        let (s, c, l, st) = (Settings::default(), catalog(), layout(), sets());
+        let cfg = compile(&CompileInput {
+            settings: &s,
+            catalog: &c,
+            layout: &l,
+            capture: Capture::Tun,
+            provider_path: "providers/a.txt",
+            sets: &st,
+            server_dns: &[],
+        });
+        let exprs = cfg["proxy-providers"][PROVIDER]["override"]["override-expr"]
+            .as_array()
+            .expect("override-expr array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>();
+        assert!(exprs.iter().any(|e| e.contains(".udp == null) | .udp) = true")), "missing default udp override");
+        assert!(
+            exprs.iter().any(|e| e.contains(".type == \"vless\"") && e.contains(".packet-encoding == null) | .packet-encoding) = \"xudp\"")),
+            "missing default VLESS xudp override"
+        );
     }
 }
